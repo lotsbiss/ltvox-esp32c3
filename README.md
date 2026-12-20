@@ -4,7 +4,7 @@
 
 **16 kHz 单声道 · U16 INT8 · GPIO10 PWM · ESP-IDF 6.1**
 
-[**在线试音**](https://lotsbiss.github.io/ltvox-esp32c3/) · [下载固件与串口助手](https://github.com/lotsbiss/ltvox-esp32c3/releases/latest) · [接线](#接线) · [串口协议](docs/protocol.md) · [模型与实测](docs/model.md) · [English](docs/quickstart-en.md)
+[**在线试音**](https://lotsbiss.github.io/ltvox-esp32c3/) · [作者 lotsbiss · B站](https://space.bilibili.com/1343697) · [下载固件与串口助手](https://github.com/lotsbiss/ltvox-esp32c3/releases/latest) · [接线](#接线) · [串口协议](docs/protocol.md) · [模型与实测](docs/model.md) · [English](docs/quickstart-en.md)
 
 ## 编译
 
