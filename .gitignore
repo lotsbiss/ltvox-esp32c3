@@ -1,0 +1,15 @@
+/build*/
+/sdkconfig
+/sdkconfig.old
+/dependencies.lock
+/managed_components/
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+/serial_assistant/serial_logs/
+/serial-logs/

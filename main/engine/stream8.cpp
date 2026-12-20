@@ -1,0 +1,299 @@
+#ifdef _MSC_VER
+#define __attribute__(x)
+#define __builtin_expect(x,y) (x)
+#endif
+#include "stream8.h"
+#include "core/chotu8.h"
+#include "text8.h"
+#ifdef CH8_C3_STAGED
+#include "c3_arena.h"
+#include "esp_timer.h"
+#endif
+
+#if !defined(CH8_RING) || CH8_DMA_FRAMES != 1
+#error This streaming component requires CH8_RING and CH8_DMA_FRAMES=1
+#endif
+#ifdef CH8_REPLAY_COUNTER
+extern "C" unsigned ch8_replays;
+#endif
+#ifdef CH8_COUNT
+extern void ch8_count_dot(int,uintptr_t);
+extern void ch8_count_scalar(int);
+extern void ch8_count_stage(int,int,int,int);
+extern void ch8_count_frame(const Ch8Frame*);
+extern void ch8_count_pcm(const int32_t*);
+#endif
+#include "core/acoustic8.h"
+
+namespace {
+using namespace ch8;
+constexpr size_t BANK=sizeof(Encoded)*PHONES;
+constexpr size_t PREFIX=BANK+sizeof(VocScratch);
+#ifdef CH8_C3_STAGED
+static_assert(BANK==C3_BANK_BYTES && sizeof(Frame)==78);
+#ifdef CH8_C3_FLOW
+#include "flow_state.inc"
+#else
+static_assert(CH8_WIDE_BYTES<=C3_FRAME_BASE);
+// Input frames occupy the end of the future PCM region. After t frames
+// the writer ends at 400*t. The next encoder batch still needs t-1,
+// which starts at 103040+78*(t-1), strictly ahead for all t < 320.
+static_assert(400*(C3_FRAMES-1) <= C3_FRAME_BASE+78*(C3_FRAMES-2));
+struct FrameBank {
+    Frame f[C3_FRAMES];
+    static void* operator new(size_t,void* p)noexcept{return p;}
+};
+struct Stream;
+struct Stage {
+    FrameBank* bank;
+    Stream* ctx;
+    int count,chunks;
+    uint16_t end[C3_FRAMES];
+    int64_t started;
+};
+static Stage stage;
+#endif
+#endif
+static_assert(PREFIX%8==0 && PREFIX>=CH8_PLAN_MAX && alignof(VocScratch)<=8,
+              "P8 must fit before the persistent streaming state");
+static_assert(PREFIX-sizeof(AcousticTemp)>=CH8_PLAN_MAX && alignof(AcousticTemp)<=4,
+              "projection scratch would overlap an unconsumed P8 record");
+struct LongTail {
+    Frame data[64];
+    static void* operator new(size_t,void* p)noexcept{return p;}
+};
+struct Stream {
+    AcousticModel a;
+#ifdef CH8_C3_STAGED
+    // The decoder's scratch is dead when rendering begins. Reuse it for
+    // frequently read vocoder constants without reducing the PCM limit.
+    struct RenderTables {
+        I damp[257],win[400],pulse[1025];
+        static void* operator new(size_t,void* p)noexcept{return p;}
+        template<size_t N> static void stage_table(I (&out)[N],const I*& src){
+            const volatile I* from=src;
+            for(size_t i=0;i<N;++i)out[i]=from[i];
+            src=out;
+        }
+        void fill(VocModel& v){
+            stage_table(damp,v.damp);
+            stage_table(win,v.win);
+            stage_table(pulse,v.pulse);
+        }
+    };
+    static_assert(sizeof(RenderTables)<=sizeof(AcousticWork));
+    union { AcousticWork aw; RenderTables tables; };
+    Stream():aw{} {}
+#else
+    AcousticWork aw;
+#endif
+    VocModel v;
+    VocState vs;
+    uint8_t* shared;
+    Frame short_tail[16],ring[FRAME_RING],join[2];
+    Ch8PcmSink write;
+    void* user;
+    int accepted,pending;
+#ifdef CH8_C3_FLOW
+    #include "flow_batch.inc"
+#endif
+    #include "decoder_ring.inc"
+    static void* operator new(size_t,void* p)noexcept{return p;}
+    void acoustic_phase(){
+        aw.work=new(shared+sizeof(VocScratch)-sizeof(AcousticTemp)) AcousticTemp;
+    }
+#ifndef CH8_C3_STAGED
+    bool tick(bool drain=false){
+        int ready=accepted-vs.time-(drain?0:1);
+        while(ready>0 && (drain||ready>=4||vs.time<2)){
+            auto& vw=*new(shared) VocScratch;
+            int n=imin(ready,4);
+            vw.network(v,vs,ring,accepted,n);
+            for(int i=0;i<n;++i){
+                const H* pcm=vw.render(v,vs,i);
+                if(write(user,pcm,200))return false;
+            }
+            acoustic_phase();
+            ready-=n;
+        }
+        return true;
+    }
+#endif
+    bool feed(const Frame& f) {
+        if(accepted>=1000000)return false;
+#ifdef CH8_COUNT
+        ch8_count_frame(&f);
+#endif
+        ring[accepted%FRAME_RING]=f;
+        ++accepted;
+#ifdef CH8_C3_FLOW
+        return flow_feed(f);
+#elif defined(CH8_C3_STAGED)
+        if(stage.count==C3_FRAMES){ch8_overflow=1;return false;}
+        stage.bank->f[stage.count++]=f;
+        return true;
+#else
+        return accepted<2 || tick();
+#endif
+    }
+    bool output(const Frame& f){
+        if(pending>0 && accepted){
+            join[0]=ring[(accepted-1)%FRAME_RING];
+            for(int j=0;j<pending;++j){
+                I u=ratio(j+1,pending+1);
+                for(int k=0;k<39;++k){
+                    I y=mul(ONE-u,from10(join[0].v[k]))+mul(u,from10(f.v[k]));
+                    if(k==1)y=-7_q;else if(k==2)y=-1.8_q;else if(k==38)y=-1.65_q;
+                    else if(k>=3)y=mul(y,0.1_q);
+                    join[1].v[k]=H(to10(y));
+                }
+                if(!feed(join[1]))return false;
+            }
+        }
+        pending=0;
+        return feed(f);
+    }
+    struct Part {
+        uint16_t offset,n;
+        int8_t lang,left,right,pause;
+        bool read(Reader& r,int base){
+            int l=r.integer(),a=r.integer(),b=r.integer(),p=r.integer(),count=r.integer();
+            if(!r.ok||l<0||l>1||a< -1||a>12||b< -1||b>12||
+               p<0||p>32||count<3||count>PHONES-base)return false;
+            lang=int8_t(l);left=int8_t(a);right=int8_t(b);pause=int8_t(p);
+            n=uint16_t(count);offset=uint16_t(base);
+            return true;
+        }
+    };
+    Part directory[CH8_TEXT_PARTS];
+    int run(const void* p,size_t bytes,uint8_t* storage,Ch8PcmSink sink,void* who) {
+        Reader r(p,bytes,"CH8P0001");
+        int style=r.integer(),parts=r.integer();
+        const bool own=p==storage;
+        if(!r.ok || style<0 || style>3 || parts<1 || parts>(own?CH8_TEXT_PARTS:4096))return -1;
+#ifdef CH8_C3_FLOW
+        if(stage.count)return -5;
+        ch8_flow_stage(2,0);
+#endif
+        // Only a very long internal plan can overlap the (as yet unused)
+        // vocoder scratch. Project it into compact records first. The
+        // other plans still start the first span without waiting for
+        // the remaining spans to be encoded.
+        shared=storage+BANK;
+        acoustic_phase();
+        const bool staged=own && bytes>BANK;
+        int used=0;
+        if(staged){
+            for(int i=0;i<parts;++i){
+                Part& part=directory[i];
+                if(!part.read(r,used))return -1;
+                auto* rows=r.take<Phone>(part.n);
+                if(!r.ok || !aw.select(a,style,part.lang,part.n,storage+used*sizeof(Encoded))
+                         || !aw.project(rows,true))return -2;
+                used+=part.n;
+            }
+            if(!r.done())return -1;
+        }
+        vs.reset();accepted=pending=0;write=sink;user=who;
+        for(int i=0;i<parts;++i){
+            Part& part=directory[staged?i:0];
+            if(!staged && !part.read(r,0))return -1;
+            const int n=part.n;
+#ifdef CH8_COUNT
+            ch8_count_stage(0,n,part.lang,0);
+#endif
+            if(!aw.select(a,style,part.lang,n,storage+sizeof(Encoded)*part.offset))return -2;
+            if(!staged && !aw.project(r.take<Phone>(n),own))return -2;
+            if(!aw.prepare())return -2;
+            pending=i?imax(0,nearest(part.pause*aw.cfg->pause)-4):0;
+            // Borrow the unused tail only if neither encoded tokens nor
+            // unread source records can touch it. External P8 is read-only.
+            constexpr size_t edge=BANK-sizeof(LongTail);
+            const size_t occupied=staged?used*sizeof(Encoded):n*sizeof(Encoded);
+            const bool available=occupied<=edge && (staged||!own||bytes<=edge||!r.remain);
+            auto* tail=available?(new(storage+edge) LongTail)->data:short_tail;
+            if(!ring_segment(part.left,part.right,tail,available?64:16))return -5;
+        }
+        if(!accepted || !r.done())return -1;
+#ifdef CH8_C3_FLOW
+        if(!flow_emit(true) || vs.time!=accepted)return -5;
+#elif defined(CH8_C3_STAGED)
+        stage.end[stage.chunks++]=uint16_t(stage.count);
+        stage.ctx=this;
+#else
+        if(!tick(true) || vs.time!=accepted)return -5;
+#endif
+        return 200*accepted;
+    }
+};
+static_assert(alignof(Stream)<=8,"arena alignment");
+#ifdef CH8_C3_STAGED
+static_assert(PREFIX+sizeof(Stream)<=C3_WORK_BYTES,"C3 working area too small");
+#endif
+} // namespace
+#ifdef CH8_C3_STAGED
+void ch8_stage_begin(void) {
+    stage.started=esp_timer_get_time();
+#ifdef CH8_C3_FLOW
+    stage.count=ch8_overflow=0;
+    stage.primed=false;
+    stage.vocoder=ch8_acoustic_us=0;
+    stage.bank=new(ch8_wide_buf+C3_FLOW_SCRATCH) FlowBank;
+#else
+    stage.count=stage.chunks=ch8_overflow=0;
+    stage.bank=new(ch8_wide_buf+C3_FRAME_BASE) FrameBank;
+#endif
+    static_assert(C3_WORK_OFFSET>=3*144*PANEL);
+    bind_panel(ch8_voc_buf,C3_WORK_OFFSET);
+}
+int ch8_stage_end(void) {
+#ifdef CH8_C3_FLOW
+    ch8_acoustic_us=esp_timer_get_time()-stage.started-stage.vocoder;
+    return stage.count ? -15 : 0;
+#else
+    ch8_acoustic_us=esp_timer_get_time()-stage.started;
+    auto& ctx=*stage.ctx;
+    (new(&ctx.tables) Stream::RenderTables)->fill(ctx.v);
+    auto& vw=*new(ctx.shared) VocScratch;
+    int pos=0;
+    for(int i=0;i<stage.chunks;++i) {
+        const int count=stage.end[i]-pos;
+        ctx.vs.reset();
+        if(!vw.run_wide(ctx.v,ctx.vs,stage.bank->f+pos,count,count,ctx.write,ctx.user)
+           || ctx.vs.time!=count)return -15;
+        pos+=count;
+    }
+    return 0;
+#endif
+}
+#endif
+int ch8_sample_rate(void){return 16000;}
+size_t ch8_stream_bytes(void){return PREFIX+sizeof(Stream);}
+#ifdef CH8_C3_STAGED
+// Direct P8 callers own a complete utterance. The UTF-8 wrapper can
+// instead accumulate several P8 chunks before reusing the decoder bank.
+int ch8_stream(const void* acoustic,size_t a_bytes,const void* vocoder,size_t v_bytes,
+               const void* plan,size_t plan_bytes,void* arena,size_t room,
+               Ch8PcmSink emit,void* user) {
+    ch8_stage_begin();
+    int rc=ch8_stage_plan(acoustic,a_bytes,vocoder,v_bytes,plan,plan_bytes,arena,room,emit,user);
+    if(rc<0)return rc;
+    return ch8_stage_end() ? -5 : rc;
+}
+int ch8_stage_plan(const void* acoustic,size_t a_bytes,const void* vocoder,size_t v_bytes,
+#else
+int ch8_stream(const void* acoustic,size_t a_bytes,const void* vocoder,size_t v_bytes,
+#endif
+               const void* plan,size_t plan_bytes,void* arena,size_t room,
+               Ch8PcmSink emit,void* user) {
+    if(!arena || (uintptr_t(arena)&7) || room<ch8_stream_bytes() || !emit)return -3;
+    // ch8_say_utf8 places the disposable plan in the arena prefix.
+    // Each 168-byte output token starts before its 212-byte input row.
+    // The reader has already advanced over this span; no future record
+    // is touched. Independent external plans are only read.
+    if(plan==arena && plan_bytes>CH8_PLAN_MAX)return -1;
+    auto* prefix=static_cast<uint8_t*>(arena);
+    auto ctx=new(prefix+PREFIX) Stream;
+    if(!ctx->a.load(acoustic,a_bytes) || !ctx->v.load(vocoder,v_bytes))return -4;
+    return ctx->run(plan,plan_bytes,prefix,emit,user);
+}

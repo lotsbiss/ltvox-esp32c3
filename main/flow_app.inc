@@ -1,0 +1,246 @@
+// Streaming frontend. All inference state belongs to the single main task.
+// The consumer sees only completed PCM16 through audio_stream_push().
+#include "flow_text.h"
+#include <stdlib.h>
+
+enum { LINE_BYTES=4096, RING_SAMPLES=41600, BLOCK=3200, PULL_MAX=96 };
+_Static_assert(RING_SAMPLES % BLOCK == 0, "capture ranges must not straddle ring end");
+static int16_t *ring;
+static char line[LINE_BYTES+1];
+static uint32_t lead_override;
+static struct {
+    int64_t start,first,voc_start,voc_us;
+    uint32_t count,crc,lead;
+    bool play;
+    esp_err_t result;
+} job;
+
+// Keep stage boundaries visible to the offline RV32 instruction/cache tracer.
+void __attribute__((noinline)) ch8_flow_stage(int kind, int n)
+{
+    (void)n;
+    if(kind==0) job.voc_start=esp_timer_get_time();
+    if(kind==1) job.voc_us+=esp_timer_get_time()-job.voc_start;
+    // Entering another plan before playback: a very short, slow opening
+    // followed by a full encoder pass is the hardest startup case. Count
+    // input stalls too. Once the timer runs we never pause it to refill.
+    if(kind==2 && job.play && !lead_override && job.count && job.count<job.lead
+       && (esp_timer_get_time()-job.start)*16 >= (int64_t)job.count*980
+       && audio_stream_raise_prefill(192*C3_HOP))
+        job.lead=192*C3_HOP;
+}
+
+// Single outstanding request, less than one UART FIFO. While decoding,
+// opportunistically fill the same RAM that normally holds a console line.
+typedef struct {
+    uint32_t left, rd, avail, in_flight;
+} Input;
+static Input *source;
+static void poll_source(void)
+{
+    Input *q=source;
+    if(!q) return;
+    uint8_t c;
+    while(q->in_flight && esp_rom_output_rx_one_char(&c)==0){
+        line[(q->rd+q->avail)%LINE_BYTES]=(char)c;
+        ++q->avail;
+        --q->in_flight;
+    }
+    if(!q->in_flight && q->left && q->avail<=LINE_BYTES-PULL_MAX){
+        unsigned ask=q->left<PULL_MAX?q->left:PULL_MAX;
+        q->left-=ask;
+        q->in_flight=ask;
+        printf("PULL %u\n",ask);
+        fflush(stdout);
+    }
+}
+static int read_source(void *arg, char *dst, size_t cap)
+{
+    Input *q=arg;
+    int64_t deadline=esp_timer_get_time()+5000000;
+    do {
+        poll_source();
+        if(q->avail
+        ){
+            size_t n=LINE_BYTES-q->rd;
+            if(n>q->avail)n=q->avail;
+            if(n>cap)n=cap;
+            memcpy(dst,line+q->rd,n);
+            q->rd=(q->rd+n)%LINE_BYTES;
+            q->avail-=n;
+            return (int)n;
+        }
+        if(!q->left && !q->in_flight)return 0;
+        vTaskDelay(1);
+    } while(esp_timer_get_time()<deadline);
+    return -1;
+}
+
+
+static int push_pcm(void *ctx, const int16_t *x, int n)
+{
+    if(n!=C3_HOP || job.count>UINT32_MAX-C3_HOP)return -1;
+    if(!job.count)job.first=esp_timer_get_time()-job.start;
+    job.crc=esp_rom_crc32_le(job.crc,(const uint8_t*)x,n*sizeof(*x));
+    if(job.play){
+        job.result=audio_stream_push(x,n);
+        if(job.result!=ESP_OK)return -1;
+    }
+    job.count+=n;
+    if(job.count%BLOCK==0){
+        ch8_service();
+    }
+    return 0;
+}
+
+static void speak_flow(const char *text,uint32_t length,bool play)
+{
+    const Ch8Voice voice={
+        ch8_acoustic,(size_t)(ch8_acoustic_end-ch8_acoustic),
+        ch8_vocoder,(size_t)(ch8_vocoder_end-ch8_vocoder),
+        ch8_lex,(size_t)(ch8_lex_end-ch8_lex)
+    };
+    Input input={.left=length};
+    Ch8Utterance stat={0};
+    audio_stream_stats_t meter={0};
+    memset(&job,0,sizeof(job));
+    // A short first clause can hide a long encoder pass at the next
+    // P8 boundary. Do not use the single-line latency setting for a file.
+    job.lead=lead_override ? lead_override :
+        (text && length<=78 ? 48*C3_HOP : 144*C3_HOP);
+    if(play && audio_stream_begin(ring,RING_SAMPLES,job.lead)!=ESP_OK){
+        puts("REJECT audio busy");
+        return;
+    }
+    job.play=play;
+    hints=0;
+    last_yield=job.start=esp_timer_get_time();
+    int rc;
+    if(text){
+        rc=ch8_say_utf8(&voice,text,length,3,work,C3_WORK_BYTES,push_pcm,NULL,&stat);
+    }else{
+        source=&input;
+        rc=ch8_say_source(&voice,read_source,&input,3,work,C3_WORK_BYTES,push_pcm,NULL,&stat);
+        source=NULL;
+    }
+    int64_t ready=esp_timer_get_time()-job.start;
+    if(rc || !job.count || stat.consumed!=length || stat.samples!=job.count){
+        if(play)audio_stream_abort();
+        // If an input request was outstanding, consume its remaining bytes
+        // before accepting another line. Do not parse its payload as commands.
+        if(!text && input.in_flight){
+            int64_t limit=esp_timer_get_time()+500000;
+            uint8_t c;
+            while(input.in_flight && esp_timer_get_time()<limit){
+                if(esp_rom_output_rx_one_char(&c)==0)--input.in_flight;
+                else vTaskDelay(1);
+            }
+        }
+        printf("REJECT rc=%d bytes=%u pcm=%" PRIu32 " driver=%s\n",rc,(unsigned)stat.consumed,
+               job.count,esp_err_to_name(job.result));
+        return;
+    }
+    if(play)job.result=audio_stream_end(&meter);
+    // Producer throttling is reported separately from compute + preemption.
+    const int64_t busy=ready-meter.wait_us;
+    printf("PCM samples=%" PRIu32 " crc32=%08" PRIx32 " first_us=%" PRId64
+           " synth_us=%" PRId64 " rtf_x1000=%" PRId64 " stack=%u chunks=%" PRIu64 "\n",
+           job.count,job.crc,job.first,busy,busy*16/job.count,
+           (unsigned)uxTaskGetStackHighWaterMark(NULL),stat.chunks);
+    printf("STAGES text_acoustic_us=%" PRId64 " vocoder_us=%" PRId64
+           " frames=%" PRIu32 " preload=%u hints=%u\n",
+           ready-job.voc_us,job.voc_us-meter.wait_us,job.count/C3_HOP,(unsigned)prefetch,hints);
+    if(play){
+        bool ok=job.result==ESP_OK && !meter.underrun_samples && meter.played==job.count;
+        printf("PLAY %s samples=%" PRIu32 " elapsed_us=%" PRId64 " start_us=%" PRId64
+               " ready_us=%" PRId64 " wait_us=%" PRId64 " min_queue=%" PRIu32
+               " underrun=%" PRIu32 " prefill=%" PRIu32 " heap_min=%u result=%s"
+               " timer_delta_us=%" PRId64 "\n",
+               ok?"ESP_OK":"FAILED",meter.played,meter.elapsed_us,meter.started_us-job.start,
+               ready,meter.wait_us,meter.min_queued,meter.underrun_samples,job.lead,
+               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+               esp_err_to_name(job.result),
+               meter.elapsed_us-(((int64_t)meter.played+meter.underrun_samples+1)*125+1)/2);
+    }
+}
+
+static void run_command(void)
+{
+    if(!strcmp(line,"/demo")){
+        speak_flow(demo,strlen(demo),true);
+    }else if(!strcmp(line,"/long")){
+        static const char passage[]=
+            "欢迎来到周末飞行小课堂！今天，我们来试飞这架小飞机。先看看左边的指示灯。绿灯亮了，我们就能出发啦！"
+            "把机头对准风吹来的方向，拿稳机身，轻轻往前跑。看，它飞起来了！先别急着转弯。"
+            "现在慢慢向左转，注意空速和高度。很好，保持机翼水平，稳稳地往前飞。";
+        speak_flow(passage,strlen(passage),true);
+    }else if(!strcmp(line,"/bench")){
+        const bool prev=prefetch;
+        for(unsigned i=0;i<6;++i){
+            prefetch=((i^(i>>1))&1)!=0;
+            printf("BENCH run=%u preload=%u\n",i+1,(unsigned)prefetch);
+            printf("SAY %s\n",demo);
+            speak_flow(demo,strlen(demo),false);
+        }
+        prefetch=prev;
+    }else if(!strcmp(line,"/prefetch off")||!strcmp(line,"/prefetch on")){
+        prefetch=!strcmp(line,"/prefetch on");
+        printf("PREFETCH %s\n",prefetch?"on":"off");
+    }else if(!strcmp(line,"/tone")){
+        static const int16_t sine[]={0,1567,2896,3784,4096,3784,2896,1567,
+                                    0,-1567,-2896,-3784,-4096,-3784,-2896,-1567};
+        for(int i=0;i<BLOCK;++i)ring[i]=sine[i%16];
+        esp_err_t result=audio_play(ring,BLOCK);
+        printf("PLAY %s samples=%d\n",esp_err_to_name(result),BLOCK);
+    }else if(!strcmp(line,"/lead auto")){
+        lead_override=0;
+        puts("PREFILL auto");
+    }else if(!strncmp(line,"/read ",6) || !strncmp(line,"/lead ",6)){
+        char *end;
+        unsigned long n=strtoul(line+6,&end,10);
+        if(line[6]<'0' || line[6]>'9' || *end || n==0 || n>16777216UL){puts("REJECT size");return;}
+        if(line[1]=='r')speak_flow(NULL,(uint32_t)n,true);
+        else if(n>=200 && n<=2400 && n%25==0){
+            lead_override=n*(SAMPLE_HZ/1000);
+            printf("PREFILL %lu ms\n",n);
+        }else puts("REJECT lead range 200..2400 ms, step 25");
+    }else if(line[0]=='/')puts("REJECT unknown command");
+    else speak_flow(line,strlen(line),true);
+}
+
+void app_main(void)
+{
+    ESP_ERROR_CHECK(ch8_sample_rate()==SAMPLE_HZ && ch8_voice_bytes()<=C3_WORK_BYTES
+                    ? ESP_OK : ESP_ERR_INVALID_SIZE);
+    ring=heap_caps_malloc(RING_SAMPLES*sizeof(*ring),MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(ring?ESP_OK:ESP_ERR_NO_MEM);
+    audio_init();
+    printf("CHOTU U16 FLOW GPIO%d pwm=%d Hz PCM=%d Hz ring=%d heap=%u\n",
+           AUDIO_GPIO,PWM_HZ,SAMPLE_HZ,RING_SAMPLES,
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+    for(;;){
+        puts("READY /demo /long /tone /bench /read N /lead ms|auto /prefetch on|off or UTF-8 (4096 bytes)");
+        fflush(stdout);
+        size_t count=0;
+        bool invalid=false;
+        for(;;){
+            uint8_t c;
+            if(esp_rom_output_rx_one_char(&c)!=0){
+                vTaskDelay(1);
+                continue;
+            }
+            if(c=='\r'||c=='\n'){
+                // Only LF terminates /read. Do not feed a CRLF trailer
+                // into the first length-delimited UTF-8 payload.
+                if(c=='\r' && count>=6 && !memcmp(line,"/read ",6))continue;
+                if(invalid||count)break;
+                continue;
+            }
+            if(!c || count==LINE_BYTES)invalid=true;
+            else line[count++]=(char)c;
+        }
+        line[count]=0;
+        if(invalid)puts("REJECT invalid or long line");
+        else run_command();
+    }
+}
