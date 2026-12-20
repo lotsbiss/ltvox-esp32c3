@@ -2,6 +2,8 @@
 
 Offline Mandarin and English streaming TTS, including mixed sentences. The firmware uses a single 160 MHz core and no PSRAM.
 
+[**Try the online demo**](https://lotsbiss.github.io/ltvox-esp32c3/) · [lotsbiss on Bilibili](https://space.bilibili.com/1343697)
+
 ## Build
 
 Use an ESP-IDF 6.1 shell in the project root. The target is already ESP32-C3.
