@@ -1,3 +1,6 @@
+#ifndef CH8_FLOW_SMOOTH
+#define CH8_FLOW_SMOOTH 0
+#endif
 // The decoder keeps 16 feature rows and two mirrored copies of the
 // scalar pitch/gain envelopes, so smoothing crosses the ring boundary.
 static int slot(int t){return t&15;}
@@ -170,17 +173,28 @@ void batch_commit24(int tm,int u,int& postphone,I pitch,I clarity,int origin,int
 // and continue with the same ring. Each frame is delivered once.
 bool ring_segment(int left,int right,Frame* carry,int hold){
     const bool trim=left>=0&&right>=0;
-    const auto& c=*aw.cfg;const auto& opt=*aw.english;
-    I rate=aw.en?mul(divq(c.pitch,1.026_q),opt.pitch_center):c.pitch;
-    I pitch=divq(lnq(rate),0.32925287_q);
-    I clarity=aw.en?mul(divq(c.clarity,1.12_q),opt.detail):c.clarity;
     I high=divq(lnq(aw.en?336_q:317_q)-4.95309067_q,0.32925287_q);
     // Mandarin: 10 convolution + 5 prosody.
     // English:   8 convolution + 5 prosody + 2 derivative.
     const int delay=aw.en?17:15;
     const int frames=aw.total;
+#if CH8_FLOW_SMOOTH && defined(CH8_C3_FLOW)
+    const int prior_time=vs.time;
+#endif
     int origin=0,next=0,last=-1,confirmed=-1;
+#if CH8_TRI_LIVE
+    constexpr int fade=3;
+    Frame previous[fade];
+    int blended=fade;
+#endif
     for(;;){
+        const auto& c=*aw.cfg;const auto& opt=*aw.english;
+        I rate=aw.en?mul(divq(c.pitch,1.026_q),opt.pitch_center):c.pitch;
+        I pitch=divq(lnq(rate),0.32925287_q);
+        I clarity=aw.en?mul(divq(c.clarity,1.12_q),opt.detail):c.clarity;
+#if CH8_TRI_LIVE
+        unsigned change=0;
+#endif
         // Ring indices and convolution bounds are local to the current
         // window. Timelines, cadence, trimming and delivery use absolute
         // positions in the original language span.
@@ -195,16 +209,56 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
 #ifdef CH8_C3_WIDE
                 int nw=imin(Wide::W,aw.total+delay-t);
 #ifdef CH8_C3_FLOW
+#if CH8_FLOW_SMOOTH
+                // The first tile after a language transition usually
+                // confirms a pause. Publish it before another full tile.
+                if(prior_time && !origin && stage.primed && vs.time==prior_time){
+                    if(t && stage.count>1 && !flow_emit(false))return false;
+                    if(!t)nw=imin(nw,delay+aw.seq[0].time.d+4);
+                }
+#endif
+#if CH8_TRI_LIVE
+                // A pending tail may still become a pause. Do not switch
+                // during a replay, before delivery, or inside that tail.
+                if(t>=delay && origin+t-delay==next && next && blended==fade && nw>=fade &&
+                   (!ch8_voice_can_switch || ch8_voice_can_switch(aw.count))){
+                    change=live_request();
+                    if(change)nw=fade;
+                }
+#endif
                 if(!t && !origin && !accepted)
-                    stage.boundary=stage.primed && aw.count>=30;
+                    stage.boundary=stage.primed && (CH8_FLOW_SMOOTH || aw.count>=30);
                 if((!stage.primed || stage.boundary) && !t && !origin && !accepted){
+#if CH8_FLOW_SMOOTH
+                    // Mixed text removes leading silence. Budget through
+                    // the initial phone plus three frames for the onset
+                    // detector. This is only a scheduling hint: keep all
+                    // original trimming and the full receptive field.
+                    const int first=(stage.primed?4:CH8_FLOW_FIRST_VOC)+1;
+                    const int onset=trim?aw.seq[0].time.d+3:0;
+                    nw=imin(nw,delay+imax(first,onset));
+#else
                     // Leave enough context for the 15-frame delay and
                     // one frame of vocoder lookahead. Mixed spans also
                     // trim leading silence. Do not add a decoder pass.
                     const int first=delay+CH8_FLOW_FIRST_VOC+1+(trim?8:0);
                     const int rem=(aw.total+delay-1)%Wide::W+1;
                     nw=imin(nw,(imax(first,rem)+3)&~3);
+#endif
                 }
+#if CH8_FLOW_SMOOTH
+                else if(!stage.primed && !origin && t){
+                    const int left=16-vs.time+1-stage.count;
+                    nw=imin(nw,imax(8,(left+3)&~3));
+                }
+                // Limit the initial bursts, then recover the normal
+                // 40-frame cadence at the third tile boundary. A three-
+                // frame live fade and its warm-up must never be split.
+                else if(!origin && t && t<120 && nw>=8){
+                    const int target=120-t;
+                    nw=imin(nw,target<8?32:imin(32,target));
+                }
+#endif
 #endif
                 wide_step(t,phone,nw,origin);
 #ifdef CH8_C3_FLOW
@@ -228,6 +282,24 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
             if(pos<next)continue; // warm-up, audio already emitted
             Frame& f=carry[pos&(hold-1)];
             close_frame(k,high,f,origin);
+#if CH8_TRI_LIVE
+            if(change){
+                // Calculate the first three not-yet-delivered frames in
+                // the old voice too. Nothing is emitted until after the
+                // new speaker has warmed up at the same timeline offset.
+                previous[current-1]=f;
+                if(ahead)continue;
+                if(!live_switch(change,true))return false;
+                origin=imax(0,next-delay);
+                blended=0;restart=true;break;
+            }
+            if(blended<fade){
+                const Frame& prior=previous[blended];
+                const int w=++blended;
+                for(int j=0;j<39;++j)
+                    f.v[j]=H(divround((fade+1-w)*int(prior.v[j])+w*int(f.v[j]),fade+1));
+            }
+#endif
             if(!trim || pos<=confirmed){
                 if(!output(f))return false;
                 ++next;

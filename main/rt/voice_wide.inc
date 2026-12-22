@@ -1,14 +1,15 @@
-// Included inside VocScratch. One shared, 16-byte-aligned ch8_voc_buf[]
-// by the C3 single-speaker application. The first four spectral rows use
-// the original scratch. Other rows are stored until their render turn.
+// Included inside VocScratch. The first four spectral rows use the
+// rendering scratch. Other rows stay in WideOut until their render turn.
 static constexpr int WIDE_ROWS=32, SPECTRAL_ROWS=16;
 struct WideCore {
     I hidden[WIDE_ROWS][96],buf[WIDE_ROWS][128],in[(WIDE_ROWS+2)*40];
     Row<128> packed[WIDE_ROWS];
+    QuadPlan<160> plan[WIDE_ROWS/4];
     static void* operator new(size_t,void* p)noexcept{return p;}
 };
 struct WideOut {
     I corr[SPECTRAL_ROWS-4][384],env[SPECTRAL_ROWS-4][514];
+    QuadPlan<160> plan[SPECTRAL_ROWS/4];
     static void* operator new(size_t,void* p)noexcept{return p;}
 };
 struct Wide {
@@ -17,7 +18,9 @@ struct Wide {
     I hz[WIDE_ROWS+1],voiced[WIDE_ROWS];
     View src[WIDE_ROWS];
     I* dst[WIDE_ROWS];
-    QuadPlan<160> plan[WIDE_ROWS/4];
+    // Only the encoder needs all eight projection quads. The two spectral
+    // projections use at most four, after the encoder has released core.
+    static_assert(WIDE_ROWS%4==0 && SPECTRAL_ROWS%4==0);
     union {WideCore core; WideOut out;};
     static void* operator new(size_t,void* p)noexcept{return p;}
 
@@ -65,7 +68,7 @@ struct Wide {
 
     // Keep time quads independent. Changing only the order of panels
     // reuses every weight across all quads, with ordinary P16 bounds.
-    __attribute__((noinline,section(".iram1.ch8_vproj"))) void project(const Affine& map,int count){
+    __attribute__((noinline,section(".iram1.ch8_vproj"))) void project(const Affine& map,int count,QuadPlan<160>* plan){
         if(count==1){map.apply(dst[0],src[0]);return;}
         const int k=map.n;
         ch8_preload(map.w,k*imin(PANEL,map.o));
@@ -123,7 +126,7 @@ struct Wide {
             a.packed[i].pack(a.in+40*i,120);
             src[i]=a.packed[i].view();dst[i]=a.hidden[i];
         }
-        project(m.stem,count);
+        project(m.stem,count,a.plan);
         for(const auto& b:m.block){
             for(int i=0;i<count;i++){
                 for(int j=0;j<96;j++)a.buf[i][j]=a.hidden[i][j];
@@ -131,12 +134,12 @@ struct Wide {
                 a.packed[i].pack(a.buf[i],96);
                 src[i]=a.packed[i].view();dst[i]=a.buf[i];
             }
-            project(b.up,count);
+            project(b.up,count,a.plan);
             for(int i=0;i<count;i++){
                 silu24(a.buf[i],128);a.packed[i].pack(a.buf[i],128);
                 src[i]=a.packed[i].view();
             }
-            project(b.down,count);
+            project(b.down,count,a.plan);
             for(int i=0;i<count;i++)for(int j=0;j<96;j++)a.hidden[i][j]+=a.buf[i][j];
         }
         for(int i=0;i<count;i++){
@@ -196,12 +199,12 @@ bool run_wide(const VocModel& m,VocState& s,const Frame* frames,int total,int n,
                 w.src[i]=w.basis[at+i].view();
                 w.dst[i]=i<4?env[i]:out.env[i-4];
             }
-            w.project(m.basis,span);
+            w.project(m.basis,span,out.plan);
             for(int i=0;i<span;i++){
                 w.src[i]=w.head[at+i].view();
                 w.dst[i]=i<4?corr[i]:out.corr[i-4];
             }
-            w.project(m.head,span);
+            w.project(m.head,span,out.plan);
             for(int i=0;i<span;i++){
                 const int r=i%4;
                 hz[r]=w.hz[at+i];hz[r+1]=w.hz[at+i+1];

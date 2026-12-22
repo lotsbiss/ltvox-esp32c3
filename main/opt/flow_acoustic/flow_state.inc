@@ -8,8 +8,14 @@ struct FlowHead {
     I y[Wide::W][39];
     static void* operator new(size_t,void* p)noexcept{return p;}
 };
-static_assert(sizeof(Wide)<=C3_FLOW_SCRATCH);
-static_assert(sizeof(VocScratch::Wide)<=C3_FLOW_SCRATCH);
+// acoustic_phase() uses the very end of the transient region. Projection
+// and live re-encoding must not touch that tail while it is in use.
+static_assert(sizeof(Wide)+sizeof(AcousticTemp)<=C3_FLOW_SCRATCH);
+static_assert(CH8_PLAN_MAX+PHONES*sizeof(Timeline)+sizeof(AcousticTemp)<=C3_FLOW_SCRATCH);
+static_assert(sizeof(VocScratch::Wide)<=C3_VOC_OFFSET);
+static_assert(C3_VOC_OFFSET%16==0 && C3_VOC_OFFSET+sizeof(VocScratch)<=C3_FLOW_SCRATCH);
+static_assert(C3_FLOW_SCRATCH-sizeof(VocScratch)>=C3_VOC_OFFSET);
+static_assert(alignof(Wide)<=8 && alignof(VocScratch::Wide)<=8);
 static_assert(C3_FLOW_SCRATCH+sizeof(FlowBank)<=C3_WIDE_BYTES);
 static_assert(C3_FLOW_SCRATCH%16==0 && C3_WORK_OFFSET%16==0);
 static_assert(VocScratch::WIDE_ROWS==32);

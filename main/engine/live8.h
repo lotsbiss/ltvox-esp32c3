@@ -12,7 +12,7 @@ typedef struct Ch8Voice {
 } Ch8Voice;
 typedef struct Ch8Utterance {
     uint64_t samples, chunks, phones, parts, spelled;
-    size_t consumed;  /* UTF-8 bytes in completed chunks */
+    size_t consumed;  /* Original UTF-8 bytes, including voice tags. */
 } Ch8Utterance;
 /* 8-byte aligned scratch for one speaker. Excludes external DMA, task stack and assets. */
 size_t ch8_voice_bytes(void);
@@ -21,7 +21,9 @@ size_t ch8_voice_bytes(void);
  * Callback receives mono PCM16 at ch8_sample_rate() Hz. Abort by returning nonzero. It must consume
  * or copy samples before returning. For async DMA use ch8_fifo_push in fifo8.h.
  * Return 0 success, -1..-6 per text8.h, or -11..-15 for an inference error
- * (-14 invalid model, -15 cancelled or sink failure). Successful earlier audio may
+ * (-14 invalid model, -15 cancelled or sink failure). C3 FLOW also accepts
+ * [01], [02], [03] before a phrase and returns -8 for an invalid voice tag.
+ * Apply a default speaker before each independent call. Earlier audio may
  * have been emitted when a later clause fails. The optional stats count complete chunks.
  * Send additional complete phrases through the same persistent queue before draining. */
 int ch8_say_utf8(const Ch8Voice* voice,const char* text,size_t size,int style,

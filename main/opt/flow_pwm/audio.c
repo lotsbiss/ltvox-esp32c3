@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "../../tri_uart.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -259,6 +260,19 @@ uint32_t audio_stream_queued(void)
     return producer.open ? stream.published - stream.played : 0;
 }
 
+// The producer can continue a dialogue before committing EOS. Start an
+// already-complete short opening here if it did not hit the lead target.
+esp_err_t audio_stream_arm(void)
+{
+    if (!producer.open || stream.eos || !stream.published) return ESP_ERR_INVALID_STATE;
+    return producer.started ? ESP_OK : start_timer();
+}
+
+uint32_t audio_stream_minimum(void)
+{
+    return stream.min_queued;
+}
+
 // Block only on a full queue or while draining EOS. Bound the wait even if
 // no interrupt ever arrives, and allow the idle task to service the watchdog.
 static esp_err_t wait_for_progress(bool draining)
@@ -267,6 +281,7 @@ static esp_err_t wait_for_progress(bool draining)
     uint32_t prior = stream.played;
     do {
         vTaskDelay(1);
+        ch8_console_poll();
         now = esp_timer_get_time();
         const uint32_t played = stream.played;
         if (played != prior) {

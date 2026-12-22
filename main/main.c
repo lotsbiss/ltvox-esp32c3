@@ -9,6 +9,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "live8.h"
+#include "tri_voice.h"
+#include "tri_uart.h"
 
 extern const uint8_t ch8_acoustic[], ch8_acoustic_end[], ch8_vocoder[], ch8_vocoder_end[];
 extern const uint8_t ch8_lex[], ch8_lex_end[];
@@ -34,7 +36,7 @@ ch8_preload(const void *data, unsigned bytes) {
     cache_hal_preload(CACHE_LL_LEVEL_EXT_MEM,CACHE_TYPE_ALL,lo,hi-lo,CACHE_PRELOAD_ORDER_ASCENDING);
     ++hints;
 }
-_Alignas(16) uint8_t ch8_wide_buf[C3_WIDE_BYTES];
+uint8_t* ch8_wide_buf; // Bound to the caller's arena in ch8_stage_plan.
 _Alignas(16) uint8_t ch8_voc_buf[C3_WORK_OFFSET + C3_WORK_BYTES];
 #define work (ch8_voc_buf+C3_WORK_OFFSET)
 int ch8_overflow;

@@ -24,7 +24,7 @@ try:
 except Exception:
     pass
 app = tk.Tk()
-app.title('LtVox 轻语  ·  ESP32-C3 串口监视器')
+app.title('LtVox 轻语  ·  ESP32-C3 三声线')
 app.configure(bg='#edf2f7')
 app.geometry(f'{min(1020, app.winfo_screenwidth()-60)}x{min(700, app.winfo_screenheight()-100)}')
 app.minsize(730, 430)
@@ -38,6 +38,8 @@ last_rx = None
 reader = None
 flow_ready = False
 flow_seen = False
+live = False
+awaiting_ack = False
 decoder = codecs.getincrementaldecoder('utf-8')('replace')
 ansi = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 
@@ -71,6 +73,12 @@ scroll = tk.BooleanVar(value=True)
 tk.Checkbutton(bar, text='自动滚动', variable=scroll, bg='#edf2f7').pack(side='right', padx=8)
 bottom = tk.Frame(app, bg='#edf2f7')
 bottom.pack(side='bottom', fill='x', padx=15, pady=10)
+voices = tk.Frame(bottom, bg='#edf2f7')
+voices.pack(fill='x',pady=(0,8))
+for tag, title in (('[01]', '01 男声'), ('[02]', '02 女声'), ('[03]', '03 女声')):
+    button(voices, title, lambda code=tag: send(code)).pack(side='left',padx=(0,6))
+button(voices, '三人对话', lambda: start_reader((Path(__file__).resolve().parent.parent/'examples'/'dialogue.txt').read_text(encoding='utf-8'))).pack(side='right')
+tk.Label(voices,text='点击换声，输入 [02]你好。 指定台词',font=font,bg='#edf2f7',fg='#405773').pack(side='left',padx=5)
 row = tk.Frame(bottom, bg='#edf2f7')
 row.pack(fill='x')
 button(row, '测试音', lambda: send('/tone')).pack(side='left')
@@ -126,11 +134,14 @@ def counts():
         hint = '流式固件已就绪，长文支持 UTF-8 文本' if flow_ready else '流式合成中，请等待 READY'
     if reader:
         hint = f'长文已发送 {reader.sent:,} / {reader.size:,} 字节，等待播放结束'
+    if live:
+        hint = '等待设备确认' if awaiting_ack else '可换声或追加一行台词，最多 96 字节'
     logname = Path(log.name).name if log else '未启用'
     footer.config(text=f'RX  {rx:,} B    TX  {tx:,} B     |     {hint}      |      日志  {logname}')
 
 def clear_reader():
-    global reader, flow_ready, flow_seen
+    global reader, flow_ready, flow_seen, live, awaiting_ack
+    live = awaiting_ack = False
     reader = None
     flow_ready = flow_seen = False
 
@@ -156,7 +167,13 @@ def start_reader(text):
     return True
 
 def reader_response(line):
-    global tx, reader, flow_ready, flow_seen
+    global tx, reader, flow_ready, flow_seen, live, awaiting_ack
+    if line.startswith('LIVE READY ') and (not reader or reader.sent == reader.size):
+        live, awaiting_ack = True, False
+    if line.startswith(('VOICE ', 'QUEUED ', 'LIVE_REJECT ')):
+        awaiting_ack = False
+    if line.startswith(('READY','PCM ','REJECT','ESP-ROM:', 'Guru Meditation')):
+        live = awaiting_ack = False
     if line.startswith('READY'):
         flow_ready = flow_seen = '/read N' in line
     elif line.startswith(('ESP-ROM:', 'Guru Meditation')):
@@ -246,10 +263,15 @@ def connect():
         show('ERR',str(exc))
 
 def send(line):
-    global tx, flow_ready
+    global tx, flow_ready, awaiting_ack
     if not link:
         return show('ERR','请先连接')
-    if reader or (flow_seen and not flow_ready):
+    if live:
+        if awaiting_ack:
+            return show('ERR','请等待上一条换声或追加指令确认。')
+        if line.startswith('/') or len(line.encode()) > 96 or '\n' in line or '\r' in line:
+            return show('ERR','朗读中只接收声线标签或单行台词，最多 96 字节。长文和命令请等待 READY。')
+    elif reader or (flow_seen and not flow_ready):
         return show('ERR','当前还在播放，请等待 READY。')
     if flow_seen and (len(line.encode()) > 96 or '\n' in line or '\r' in line):
         return start_reader(line)
@@ -260,6 +282,7 @@ def send(line):
         n = link.write(data)
         if n != len(data):
             raise OSError('串口只写入了部分数据')
+        awaiting_ack = live
         flow_ready = False
         tx += n
         show('TX',line)

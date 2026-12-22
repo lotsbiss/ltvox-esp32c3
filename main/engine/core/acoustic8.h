@@ -53,14 +53,22 @@ struct Profile {
 struct English {
     I rate,protect,stress,pitch_center,contrast,detail,consonants,curve,level,soft,emphasis,gap,minstart,
       short_scale,short_comma,swing;
-    I min_ng,reserved[34];
+    I min_ng;
 };
-static_assert(sizeof(English)==51*4 && sizeof(Profile)==15*4,"unexpected settings layout");
+static_assert(sizeof(English)==17*4 && sizeof(Profile)==15*4,"unexpected settings layout");
+// LV16U002 stores each weight matrix and its scales only once. The bias
+// that immediately follows them in a flat U16 image can live in LV16S2.
+inline void speaker_linear(Affine& map,Reader& r,Reader& spk,int n,int o) {
+    map.n=n;map.o=o;map.w=r.bytes(n*o);map.scale=r.ints(o);map.bias=spk.ints(o);
+}
 struct Residual {
     Norm norm;Affine up,down;
     int gap;
-    void load(Reader& r,int dim,int width,int g){
-        gap=g;norm.load(r,dim);up.load(r,dim*3,width);down.load(r,width,dim);
+    void load(Reader& r,Reader& spk,int dim,int width,int g,bool decoder){
+        gap=g;norm.load(spk,dim);
+        if(decoder)speaker_linear(up,r,spk,dim*3,width);
+        else up.load(r,dim*3,width);
+        down.load(r,width,dim);
     }
 };
 struct ModelPart {
@@ -71,41 +79,57 @@ struct ModelPart {
     Affine pos,dur0,dur2,style0,style2,mix,proj,head;
     Norm encnorm,decnorm;
     Residual enc[4],dec[5];
-    void load(Reader& r,bool en) {
-        int d=en?96:128,nt=en?45:80;
-        width=d;blocks=en?4:5;
+    void load(Reader& r,Reader& spk) {
+        constexpr int d=128,nt=80;
+        width=d;blocks=5;
         mean=r.ints(39);sd=r.ints(39);prior=r.ints(80);
         phone=r.bytes(nt*d);phone_scale=r.ints(d);
         tone=r.bytes(6*d);tone_scale=r.ints(d);
-        pos.load(r,104,d);
+        speaker_linear(pos,r,spk,104,d);
         constexpr I e[]={1,2,3,1},c[]={1,2,4,2,1};
-        for(int j=0;j<4;++j)enc[j].load(r,d,d+16,e[j]);
-        encnorm.load(r,d);
-        dur0.load(r,d,64);dur2.load(r,64,1);style0.load(r,d,64);style2.load(r,64,3);mix.load(r,3,d);
-        proj.load(r,d+24,144);
-        for(int j=0;j<blocks;++j)dec[j].load(r,144,160,en&&j==3?1:c[j]);
-        decnorm.load(r,144);head.load(r,144,39);
+        for(int j=0;j<4;++j)enc[j].load(r,spk,d,d+16,e[j],false);
+        encnorm.load(spk,d);
+        speaker_linear(dur0,r,spk,d,64);speaker_linear(dur2,r,spk,64,1);
+        speaker_linear(style0,r,spk,d,64);speaker_linear(style2,r,spk,64,3);
+        mix.load(r,3,d);
+        speaker_linear(proj,r,spk,d+24,144);
+        for(int j=0;j<blocks;++j)dec[j].load(r,spk,144,160,c[j],true);
+        decnorm.load(spk,144);speaker_linear(head,r,spk,144,39);
         vuv_gain=r.integer();
     }
 };
 struct AcousticModel {
-    const Profile* style;
-    const English* en;
+    const Profile *common,*styles;
+    English en;
     ModelPart zh,eng;
     bool bilingual;
-    bool load(const void* data,size_t bytes) {
-        Reader r(data,bytes,"U16A32V1");
-        style=r.take<Profile>(4);en=r.take<English>(1);
-        zh.load(r,false);
-        bilingual=r.ok && r.remain!=0;
-        if(!bilingual)return false;
+    const Profile& profile(int i)const {return i?styles[i-1]:*common;}
+    bool load(const void* data,size_t bytes,const uint8_t* speaker,const char* signature) {
+        if(bytes!=867820)return false;
+        Reader r(data,bytes,"LV16U002"),spk(speaker,12784,signature);
+        if(!r.ok || !spk.ok)return false;
+        // The three per-voice styles are followed by the 15 calibrated
+        // English controls. The shared file retains swing, min_ng and
+        // 34 reserved words. Only the 17 active controls need joining.
+        common=r.take<Profile>(1);styles=spk.take<Profile>(3);
+        const I* controls=spk.ints(15);
+        const I* common_en=r.ints(36);
+        if(!r.ok || !spk.ok)return false;
+        __builtin_memcpy(&en,controls,15*sizeof(I));
+        en.swing=common_en[0];en.min_ng=common_en[1];
+        zh.load(r,spk);
+        if(!r.ok || !spk.done())return false;
+        bilingual=true;
         eng=zh; // scalar metadata copied, all encoder/decoder layers point to the same Flash matrices
         eng.prior=r.ints(80);
         eng.phone=r.bytes(45*128);eng.phone_scale=r.ints(128);
         eng.pos.load(r,104,128);
         if(!r.done())return false;
-        for(int i=0;i<4;++i)if(style[i].speed<0.5_q || style[i].speed>2_q || style[i].pitch<=0)return false;
-        return en->rate>0;
+        for(int i=0;i<4;++i) {
+            const Profile& p=profile(i);
+            if(p.speed<0.5_q || p.speed>2_q || p.pitch<=0)return false;
+        }
+        return en.rate>0;
     }
 };
 // Scheduling checks d before writing offsets. 256 * 128 is at most
@@ -657,7 +681,7 @@ struct AcousticWork {
     // from the immutable encoded tokens when a long pause needs replay.
     bool select(const AcousticModel& m,int style,bool is_english,int n,uint8_t* storage){
         if(style<0 || style>=4 || (is_english && !m.bilingual) || n<3 || n>PHONES)return false;
-        model=&m;net=is_english?&m.eng:&m.zh;cfg=&m.style[style];english=m.en;
+        model=&m;net=is_english?&m.eng:&m.zh;cfg=&m.profile(style);english=&m.en;
         en=is_english;count=n;seq.data=storage;
         return true;
     }

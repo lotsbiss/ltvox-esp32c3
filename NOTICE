@@ -1,7 +1,7 @@
 LtVox 轻语 for ESP32-C3
 Copyright 2026 lotsbiss and the LtVox contributors.
 
-This distribution includes LtVox's C3 inference engine, U16 model weights,
+This distribution includes LtVox's C3 inference engine, three U16 voices,
 serial assistant and compiled pronunciation data. The project's original
 work is licensed under Apache-2.0. Third-party material retains its notices.
 
@@ -10,7 +10,7 @@ Attribution
 Chotu TTS v0.3, KingNish
 https://huggingface.co/KingNish/Chotu-TTS-v0.3
 Apache License 2.0. LtVox adaptations include bilingual text processing,
-the U16 models, fixed-point inference and streaming ESP32-C3 PWM output.
+shared U16 weights, fixed-point inference and streaming PWM or PDM output.
 
 Qwen3-TTS-12Hz-1.7B-Base supplied synthetic speech.
 https://github.com/QwenLM/Qwen3-TTS

@@ -121,6 +121,7 @@ bool Front::en(const C* s,int n){
         else if(eq(k,"was")&&!end)assign(w,20,32,22);
         else if(eq(k,"can")&&!end&&wordset(prev,"i|we|they|you|she|he|it|who"))assign(w,8,32,11);
         else if(eq(k,"and")&&(!*prev||end))assign(w,27,11,2);
+        else if(eq(k,"read")&&eq(nxt,"me"))assign(w,14,54,2);
         else if(eq(k,"read")&&(wordset(prev,"already|has|have|had|just|i've|we've")||yesterday))assign(w,14,42,2);
         else if(eq(k,"live")&&(wordset(nxt,"music|show|concert|broadcast|stream|video|performance|recording")||wordset(prev,"go|going|watch")))assign(w,9,39,19);
         else if(eq(k,"record")&&wordset(prev,"the|a|my|your|new|his|our|her|world"))assign(w,14,42,8,47,2);

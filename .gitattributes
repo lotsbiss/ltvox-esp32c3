@@ -1,4 +1,7 @@
 * text=auto eol=lf
 *.bin binary
 *.lex binary
+*.shared binary
+*.spk binary
+*.wav binary
 *.cmd text eol=crlf

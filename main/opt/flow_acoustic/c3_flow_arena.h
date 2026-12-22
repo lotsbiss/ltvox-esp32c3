@@ -8,25 +8,26 @@
 #error CH8_FLOW_FIRST_VOC must be between 1 and 16
 #endif
 
-// Single producer. PCM output is owned by the sink, outside both arenas.
-// The prefix holds the larger of the temporal acoustic and vocoder scratch.
-// The final 34 frames keep left and right context around up to 32 outputs.
+// Single producer. The PCM ring is separate. After the token bank, the
+// transient region holds either Wide + AcousticTemp, or the two vocoder
+// workspaces. Persistent lookahead and Stream are beyond both layouts.
 enum {
     C3_HOP = 200,
     C3_BANK_BYTES = 168*256,
     C3_WORK_OFFSET = 3*144*32,
-    C3_WORK_BYTES = 82000,
+    C3_VOC_OFFSET = 56720,  // RV32 VocScratch::Wide rounded to 16 bytes
 #ifdef CH8_FLOW_REUSE
-    C3_FLOW_SCRATCH = CH8_WIDE_BYTES,
+    C3_FLOW_SCRATCH = C3_VOC_OFFSET + 20960,
 #else
-    C3_FLOW_SCRATCH = 100832,
+    C3_FLOW_SCRATCH = 100832 + 1616,
 #endif
-    C3_WIDE_BYTES = C3_FLOW_SCRATCH + 2656
+    C3_WIDE_BYTES = C3_FLOW_SCRATCH + 2656,
+    C3_WORK_BYTES = C3_BANK_BYTES + C3_WIDE_BYTES + 17232
 };
 #ifdef __cplusplus
 extern "C" {
 #endif
-extern uint8_t ch8_wide_buf[];
+extern uint8_t* ch8_wide_buf;
 extern uint8_t ch8_voc_buf[];
 extern int ch8_overflow;
 extern int64_t ch8_acoustic_us;
@@ -37,7 +38,9 @@ int ch8_stage_plan(const void* acoustic,size_t a_bytes,const void* vocoder,size_
                    const void* plan,size_t plan_bytes,void* arena,size_t room,
                    Ch8PcmSink emit,void* user);
 int ch8_stage_end(void);
-// 0 and 1 bracket a vocoder batch of n output frames. 2 starts a P8 chunk.
+// 0 and 1 bracket a vocoder batch of n output frames. 2 starts a P8 chunk
+// with n language spans. 7 reports the duration of the just-encoded span.
+// 8 gives the number of phones across the upcoming plan, before event 2.
 void ch8_flow_stage(int kind,int n);
 #ifdef __cplusplus
 }

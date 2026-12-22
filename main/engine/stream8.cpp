@@ -3,6 +3,7 @@
 #define __builtin_expect(x,y) (x)
 #endif
 #include "stream8.h"
+#include "tri_voice.h"
 #include "core/chotu8.h"
 #include "text8.h"
 #ifdef CH8_C3_STAGED
@@ -25,10 +26,65 @@ extern void ch8_count_pcm(const int32_t*);
 #endif
 #include "core/acoustic8.h"
 
+extern "C" const uint8_t ch8_speaker01[],ch8_speaker02[],ch8_speaker03[];
 namespace {
 using namespace ch8;
+struct VoiceTable {
+    const uint8_t* data;
+    const char* magic;
+};
+constexpr VoiceTable voices[]={
+    {ch8_speaker01,"LV16S201"}, {ch8_speaker02,"LV16S202"}, {ch8_speaker03,"LV16S203"}
+};
+const VoiceTable* selected=&voices[0];
+} // namespace
+int ch8_voice_select(unsigned id) {
+    if(id<1 || id>sizeof(voices)/sizeof(voices[0]))return -1;
+    selected=&voices[id-1];
+    return 0;
+}
+#if CH8_TRI_LIVE
+#if !defined(CH8_C3_FLOW) || !defined(CH8_C3_WIDE)
+#error CH8_TRI_LIVE requires the C3 flow and wide decoder
+#endif
+extern "C" unsigned ch8_voice_pending(void) __attribute__((weak));
+extern "C" bool ch8_voice_can_switch(unsigned) __attribute__((weak));
+extern "C" void ch8_voice_applied(unsigned,unsigned) __attribute__((weak));
+namespace {
+struct LiveContext {
+    const void* lex;
+    size_t lex_bytes;
+    const char* text;
+    size_t length;
+    unsigned offset,changes,last;
+    void notify(unsigned id,unsigned frames){
+        last=offset+frames*200u;
+        ++changes;
+        if(ch8_voice_applied)ch8_voice_applied(id,last);
+    }
+};
+LiveContext live;
+}
+void ch8_voice_reset(){live={};}
+unsigned ch8_voice_changes(){return live.changes;}
+unsigned ch8_voice_offset(){return live.last;}
+void ch8_voice_context(const void* lex,size_t lex_bytes,const char* text,
+                       size_t length,unsigned offset,unsigned command){
+    live.lex=lex;live.lex_bytes=lex_bytes;live.text=text;live.length=length;live.offset=offset;
+    if(command)live.notify(command,0);
+}
+#endif
+namespace {
 constexpr size_t BANK=sizeof(Encoded)*PHONES;
+#ifdef CH8_C3_FLOW
+constexpr size_t PREFIX=BANK+C3_WIDE_BYTES;
+constexpr size_t VOC_BASE=BANK+C3_FLOW_SCRATCH-sizeof(VocScratch);
+static_assert(VOC_BASE%alignof(VocScratch)==0);
+static_assert(BANK+C3_FLOW_SCRATCH-sizeof(AcousticTemp)>=CH8_PLAN_MAX);
+#else
 constexpr size_t PREFIX=BANK+sizeof(VocScratch);
+constexpr size_t VOC_BASE=BANK;
+#endif
 #ifdef CH8_C3_STAGED
 static_assert(BANK==C3_BANK_BYTES && sizeof(Frame)==78);
 #ifdef CH8_C3_FLOW
@@ -166,6 +222,9 @@ struct Stream {
         }
     };
     Part directory[CH8_TEXT_PARTS];
+#if CH8_TRI_LIVE
+    #include "tri_live.inc"
+#endif
     int run(const void* p,size_t bytes,uint8_t* storage,Ch8PcmSink sink,void* who) {
         Reader r(p,bytes,"CH8P0001");
         int style=r.integer(),parts=r.integer();
@@ -173,15 +232,20 @@ struct Stream {
         if(!r.ok || style<0 || style>3 || parts<1 || parts>(own?CH8_TEXT_PARTS:4096))return -1;
 #ifdef CH8_C3_FLOW
         if(stage.count)return -5;
-        ch8_flow_stage(2,0);
+        ch8_flow_stage(2,parts);
 #endif
         // Only a very long internal plan can overlap the (as yet unused)
         // vocoder scratch. Project it into compact records first. The
         // other plans still start the first span without waiting for
         // the remaining spans to be encoded.
-        shared=storage+BANK;
+        shared=storage+VOC_BASE;
         acoustic_phase();
         const bool staged=own && bytes>BANK;
+#if CH8_TRI_LIVE
+        live_staged=staged;
+        live_style=style;
+        live_storage=storage;
+#endif
         int used=0;
         if(staged){
             for(int i=0;i<parts;++i){
@@ -196,8 +260,20 @@ struct Stream {
         }
         vs.reset();accepted=pending=0;write=sink;user=who;
         for(int i=0;i<parts;++i){
+#if CH8_FLOW_SMOOTH && defined(CH8_C3_FLOW)
+            // Drain confirmed frames before the next language's encoder.
+            // Retain the last frame as lookahead, never reset the vocoder.
+            if(i && stage.primed && stage.count>=5 && !flow_emit(false))return -5;
+#endif
             Part& part=directory[staged?i:0];
             if(!staged && !part.read(r,0))return -1;
+#if CH8_TRI_LIVE
+            live_index=i;
+            if(i){
+                unsigned id=live_request();
+                if(id&&!live_switch(id,false))return -4;
+            }
+#endif
             const int n=part.n;
 #ifdef CH8_COUNT
             ch8_count_stage(0,n,part.lang,0);
@@ -205,6 +281,9 @@ struct Stream {
             if(!aw.select(a,style,part.lang,n,storage+sizeof(Encoded)*part.offset))return -2;
             if(!staged && !aw.project(r.take<Phone>(n),own))return -2;
             if(!aw.prepare())return -2;
+#ifdef CH8_C3_FLOW
+            ch8_flow_stage(7,aw.total);
+#endif
             pending=i?imax(0,nearest(part.pause*aw.cfg->pause)-4):0;
             // Borrow the unused tail only if neither encoded tokens nor
             // unread source records can touch it. External P8 is read-only.
@@ -238,7 +317,8 @@ void ch8_stage_begin(void) {
     stage.count=ch8_overflow=0;
     stage.primed=false;
     stage.vocoder=ch8_acoustic_us=0;
-    stage.bank=new(ch8_wide_buf+C3_FLOW_SCRATCH) FlowBank;
+    // The arena belongs to the individual plan, bound below after validation.
+    stage.bank=nullptr;
 #else
     stage.count=stage.chunks=ch8_overflow=0;
     stage.bank=new(ch8_wide_buf+C3_FRAME_BASE) FrameBank;
@@ -293,7 +373,16 @@ int ch8_stream(const void* acoustic,size_t a_bytes,const void* vocoder,size_t v_
     // is touched. Independent external plans are only read.
     if(plan==arena && plan_bytes>CH8_PLAN_MAX)return -1;
     auto* prefix=static_cast<uint8_t*>(arena);
+#ifdef CH8_C3_FLOW
+    // Any plan extending past BANK is projected in full before Wide starts.
+    // For a shorter plan all unread records stay below this boundary.
+    ch8_wide_buf=prefix+BANK;
+    stage.bank=new(ch8_wide_buf+C3_FLOW_SCRATCH) FlowBank;
+#endif
     auto ctx=new(prefix+PREFIX) Stream;
-    if(!ctx->a.load(acoustic,a_bytes) || !ctx->v.load(vocoder,v_bytes))return -4;
+#if CH8_TRI_LIVE
+    ctx->live_acoustic=acoustic;
+#endif
+    if(!ctx->a.load(acoustic,a_bytes,selected->data,selected->magic) || !ctx->v.load(vocoder,v_bytes))return -4;
     return ctx->run(plan,plan_bytes,prefix,emit,user);
 }

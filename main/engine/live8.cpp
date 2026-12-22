@@ -73,6 +73,10 @@ size_t ch8_voice_bytes(void){
     const size_t t=CH8_PLAN_MAX+ch8_text_bytes(),s=ch8_stream_bytes();
     return s>t?s:t;
 }
+#ifdef CH8_C3_FLOW
+// Both memory and UART input must see exactly the same tags and word expansion.
+#include "flow_text.inc"
+#else
 int ch8_say_utf8(const Ch8Voice* v,const char* text,size_t size,int style,
                  void* scratch,size_t bytes,Ch8PcmSink output,void* user,Ch8Utterance* stat){
     Ch8Utterance local={};
@@ -117,6 +121,4 @@ int ch8_say_utf8(const Ch8Voice* v,const char* text,size_t size,int style,
     return run.chunks?0:-5;
 }
 
-#ifdef CH8_C3_FLOW
-#include "flow_text.inc"
 #endif
