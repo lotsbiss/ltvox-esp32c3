@@ -1,4 +1,4 @@
-#include "../flow_pwm/audio.h"
+#include "audio.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -11,8 +11,8 @@
 
 #include "../../tri_uart.h"
 
-#if !CONFIG_IDF_TARGET_ESP32C3 || !CONFIG_FREERTOS_UNICORE
-#error "The C3 PDM queue assumes one core and one producer task"
+#if !CONFIG_IDF_TARGET_ESP32S3 || !CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0
+#error "Keep I2S allocation, PCM producer and refill task on CPU0"
 #endif
 
 // The public streaming ABI is shared with PWM. For PDM, played counts
@@ -38,12 +38,23 @@ static bool faulted;
 // through the RC filter; disabling TX at every EOF can step it to a rail.
 static bool carrier_on;
 // Separate from stream so we can reset the whole per-utterance state while
-// idle DMA interrupts continue. The producer and ISR share one C3 core.
+// idle DMA interrupts continue. The producer and ISR share CPU0.
 static volatile bool feeding;
+#if LTVOX_PSRAM_RING
+// Only the task reads PSRAM. The IRAM callback drains this internal FIFO,
+// including during temporary cache suspension. No external pointer is
+// dereferenced by the ISR. Tag counters are absolute PCM sample indices.
+enum { STAGE_SAMPLES = 16 * BLOCK_SAMPLES };
+static int16_t stage[STAGE_SAMPLES];
+static TaskHandle_t refiller;
+#endif
 static struct {
     const int16_t *pcm;
     uint32_t capacity;
     volatile uint32_t copied;
+#if LTVOX_PSRAM_RING
+    volatile uint32_t staged;
+#endif
     uint32_t pos;
     volatile uint32_t published, played;
     volatile bool eos, done, bad_dma;
@@ -61,6 +72,39 @@ static struct {
     bool open, started;
 } producer;
 
+#if LTVOX_PSRAM_RING
+static void stage_pcm(void)
+{
+    const uint32_t start=stream.staged;
+    uint32_t pos=start;
+    const uint32_t room=STAGE_SAMPLES-(start-stream.copied);
+    const uint32_t ready=stream.published-start;
+    uint32_t remaining=ready<room?ready:room;
+    while(remaining){
+        const uint32_t from=pos%stream.capacity, to=pos%STAGE_SAMPLES;
+        uint32_t n=stream.capacity-from;
+        if(n>STAGE_SAMPLES-to)n=STAGE_SAMPLES-to;
+        if(n>remaining)n=remaining;
+        memcpy(stage+to,stream.pcm+from,n*sizeof(*stage));
+        pos+=n;
+        remaining-=n;
+    }
+    BARRIER();
+    stream.staged=pos;
+}
+
+// Higher priority than the sole producer, pinned to the producer's core.
+// It never blocks during a copy, so prepare/abort cannot race a refill.
+static void refill_task(void *unused)
+{
+    (void)unused;
+    for(;;){
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        if(feeding && !stream.done && !stream.bad_dma)stage_pcm();
+    }
+}
+#endif
+
 // Run in the producer only during preload, then exclusively in the DMA ISR.
 // Retain the last 80 samples until EOS to match the PWM ramp.
 static void IRAM_ATTR fill_block(int16_t *dst, unsigned slot)
@@ -70,12 +114,22 @@ static void IRAM_ATTR fill_block(int16_t *dst, unsigned slot)
     const uint32_t copied = stream.copied;
     const uint32_t left = published - copied;
     const uint32_t available = eof ? left : (left > RAMP ? left - RAMP : 0);
-    const uint32_t n = available < BLOCK_SAMPLES ? available : BLOCK_SAMPLES;
+    uint32_t n = available < BLOCK_SAMPLES ? available : BLOCK_SAMPLES;
+    const uint32_t requested = n;
+#if LTVOX_PSRAM_RING
+    const uint32_t staged = stream.staged - copied;
+    if (n > staged) n = staged;
+#endif
     uint32_t pos = stream.pos;
     BARRIER();
     for (unsigned i = 0; i < n; ++i) {
+#if LTVOX_PSRAM_RING
+        int32_t x = stage[pos];
+        if (++pos == STAGE_SAMPLES) pos = 0;
+#else
         int32_t x = stream.pcm[pos];
         if (++pos == stream.capacity) pos = 0;
+#endif
         const uint32_t first = copied + i, last = left - 1 - i;
         const uint32_t edge = first < last ? first : last;
         if (edge < RAMP) x = x * (int32_t)edge / RAMP;
@@ -83,7 +137,7 @@ static void IRAM_ATTR fill_block(int16_t *dst, unsigned slot)
     }
     for (unsigned i = n; i < BLOCK_SAMPLES; ++i) dst[i] = 0;
     stream.valid[slot] = n;
-    stream.missing[slot] = eof ? 0 : BLOCK_SAMPLES - n;
+    stream.missing[slot] = eof ? requested - n : BLOCK_SAMPLES - n;
     BARRIER();
     stream.copied = copied + n;
     stream.pos = pos;
@@ -101,10 +155,16 @@ static bool IRAM_ATTR on_sent(i2s_chan_handle_t handle, i2s_event_data_t *event,
     BARRIER();
     if (stream.done || stream.bad_dma) return false;
     unsigned slot = stream.slot;
+#if LTVOX_PSRAM_RING
+    BaseType_t wake = pdFALSE;
+    if (stream.staged != stream.published) vTaskNotifyGiveFromISR(refiller, &wake);
+#else
+    const BaseType_t wake = pdFALSE;
+#endif
     if (!event->dma_buf || event->size != BLOCK_SAMPLES * sizeof(int16_t) ||
         (stream.buffer[slot] && stream.buffer[slot] != event->dma_buf)) {
         stream.bad_dma = true;
-        return false;
+        return wake == pdTRUE;
     }
     stream.buffer[slot] = event->dma_buf;
     const unsigned next = slot + 1 == DESCRIPTORS ? 0 : slot + 1;
@@ -115,7 +175,7 @@ static bool IRAM_ATTR on_sent(i2s_chan_handle_t handle, i2s_event_data_t *event,
         if (--stream.priming == 0) stream.started_us = esp_timer_get_time();
         fill_block((int16_t *)event->dma_buf, slot);
         stream.slot = next;
-        return false;
+        return wake == pdTRUE;
     }
     if (stream.drain_left) {
         // All published PCM has crossed EOF. The driver clears DMA before
@@ -126,7 +186,7 @@ static bool IRAM_ATTR on_sent(i2s_chan_handle_t handle, i2s_event_data_t *event,
             BARRIER();
             stream.done = true;
         }
-        return false;
+        return wake == pdTRUE;
     }
     const uint32_t played = stream.played + stream.valid[slot];
     stream.underrun += stream.missing[slot];
@@ -137,12 +197,16 @@ static bool IRAM_ATTR on_sent(i2s_chan_handle_t handle, i2s_event_data_t *event,
     if (stream.eos && !remaining) stream.drain_left = DRAIN_BLOCKS;
     else fill_block((int16_t *)event->dma_buf, slot);
     stream.slot = next;
-    return false;
+    return wake == pdTRUE;
 }
 
 void audio_init(void)
 {
     if (tx) return;
+#if LTVOX_PSRAM_RING
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(refill_task, "pdm_refill", 3072, NULL,
+                    configMAX_PRIORITIES-3, &refiller, 0)==pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+#endif
     i2s_chan_config_t config = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     config.dma_desc_num = DESCRIPTORS;
     config.dma_frame_num = BLOCK_SAMPLES;
@@ -182,8 +246,12 @@ void audio_init(void)
 
 static bool valid_buffer(const int16_t *data, uint32_t n)
 {
-    return data && !((uintptr_t)data & 1) && n && n <= 1024 * 1024
-           && esp_ptr_in_dram(data) && esp_ptr_in_dram((const void *)((uintptr_t)data + 2 * n - 1));
+    if (!data || ((uintptr_t)data&1) || !n || n>1024*1024) return false;
+    const void *end=(const void *)((uintptr_t)data+2*n-1);
+#if LTVOX_PSRAM_RING
+    if (esp_ptr_external_ram(data) && esp_ptr_external_ram(end)) return true;
+#endif
+    return esp_ptr_in_dram(data) && esp_ptr_in_dram(end);
 }
 
 static void prepare(const int16_t *pcm, uint32_t capacity)
@@ -217,6 +285,9 @@ int audio_stream_raise_prefill(uint32_t samples)
 
 static esp_err_t start_tx(void)
 {
+#if LTVOX_PSRAM_RING
+    stage_pcm();
+#endif
     if (carrier_on) {
         stream.priming = DESCRIPTORS;
         producer.started = true;

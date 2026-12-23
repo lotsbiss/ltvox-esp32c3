@@ -7,7 +7,7 @@ python -m pip install -r requirements.txt
 python monitor.py
 ```
 
-Windows 安装依赖后可双击 `start.cmd`。也可用 `python monitor.py COM5` 或 `python monitor.py /dev/ttyUSB0` 直接连接。默认不写日志，传入 `--log-dir ./serial_logs` 可开启本地收发日志。
+Windows 安装依赖后可双击 `start.cmd`。也可用 `python monitor.py COM8` 或 `python monitor.py /dev/ttyUSB0` 直接连接。默认不写日志，传入 `--log-dir ./serial_logs` 可开启本地收发日志。
 
 ## 声音调节
 

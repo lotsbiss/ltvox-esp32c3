@@ -1,32 +1,42 @@
-# LtVox for ESP32-C3
+# LtVox for ESP32-S3
 
-LtVox reads Mandarin, English and mixed text offline on a single 160 MHz core. It generates 16 kHz mono speech and plays it while synthesis continues. Three voices share a 64-dimensional acoustic decoder and a vocoder. Each voice supports six speech presets and live changes to speed, pitch and pauses. No PSRAM or network connection is required.
+This local DW64 port streams 16 kHz mono speech on an ESP32-S3. It supports Mandarin, English, three voices and six speech presets. The default profile targets N16R8 with 16 MB quad flash and 8 MB octal PSRAM. One 240 MHz core runs synthesis, UART processing and audio playback. ESP-IDF is built with `CONFIG_FREERTOS_UNICORE=y`. The S3 SIMD path uses signed INT8 vector products and fixed-point FFT kernels.
 
-[**Try the online demo**](https://lotsbiss.github.io/ltvox-esp32c3/) · [lotsbiss on Bilibili](https://space.bilibili.com/1343697) · [Releases](https://github.com/lotsbiss/ltvox-esp32c3/releases/latest) · [中文](../README.md)
+## Add speech to an existing ESP-IDF project
 
-[Blend two voices in the demo](https://lotsbiss.github.io/ltvox-esp32c3/#mix), choose a slot and export the `.spk` file. Replace the matching file in `models/u16/` and rebuild. The file stores the voice at the chosen mix ratio. Use the text tags to keep speed, pitch, pause and style settings.
+Copy [components/ltvox](../components/ltvox) into your project's `components/` folder, including its model files. Add `ltvox` to the caller's `PRIV_REQUIRES`, include `ltvox.h` and call `ltvox_init(NULL)` once. Call `ltvox_say(text, callback, context)` for each UTF-8 string. A [minimal buildable C example](../examples/pcm_sink/main/main.c) consumes the output without an audio driver. After adding the component, run `idf.py reconfigure build`.
 
-## Build with ESP-IDF
+The synchronous call returns after the last callback. Each callback receives 200 signed 16-bit mono samples at 16 kHz. Copy the 400 bytes before returning if your player is asynchronous. Return `ESP_OK` to continue or an error to stop. There is one engine. Concurrent and recursive calls return `ESP_ERR_INVALID_STATE`. Release its dynamic storage with `ltvox_deinit()` when finished.
 
-Open an ESP-IDF 6.1 shell in the project root. The C3 target, weights, pronunciation dictionary and inference tables are included. The prebuilt firmware uses integer PDM on GPIO10. Build this configuration from a clean directory.
+The default worker runs on CPU0 with a 12 KiB stack. A CPU0 task with adequate free stack can set `use_caller_task=true`. The default workspace prefers PSRAM and falls back to internal RAM. `LTVOX_MEMORY_COMPACT` saves 69,568 bytes of internal RAM by reusing external scratch. Your firmware keeps its own pinout, audio drivers, task configuration and partition layout. Allow room in each app slot for the entire linked image. The minimal ESP-IDF 6.1 example is about 1.63 MiB.
+
+## Memory budget
+
+The table includes 30.5 KiB of on-chip data and instructions plus the change in free heap at initialization. Choose one of the two internal RAM columns. The default worker includes its 12 KiB stack. Direct mode reuses your CPU0 task, whose existing stack is excluded. The memory measurements use ESP-IDF 6.1 and single-core ESP32-S3 QEMU with 8 MiB of quad PSRAM. The host audio driver and playback buffers are separate.
+
+| Mode | Internal RAM with worker | Internal RAM in direct mode | PSRAM | Board RTF ↓ |
+|---|---:|---:|---:|---:|
+| `LTVOX_MEMORY_AUTO` | 110.7 KiB | 98.4 KiB | 641.5 KiB | 0.1654 |
+| `LTVOX_MEMORY_COMPACT` | 42.8 KiB | 30.5 KiB | 641.5 KiB | 0.1760 |
+| `LTVOX_MEMORY_HYBRID` | 165.0 KiB | 152.7 KiB | 519.3 KiB | 0.1645 |
+| `LTVOX_MEMORY_INTERNAL` | 165.0 KiB | 152.7 KiB | 0 | 0.1814 |
+
+The RTF column uses a physical ESP32-S3 N16R8 at 240 MHz, with one core, SIMD and direct calls on CPU0. Each mode ran six scripts three times without playback. RTF is total synthesis time divided by total audio duration. Lower values are faster.
+
+The internal-only mode needs a contiguous 125,136-byte workspace. The UART player adds a 50 KiB PCM ring, in PSRAM by default or in internal RAM for `sram`. The corresponding full application images are 1.66 MiB and 1.65 MiB. See [memory details](model.md#单核和内存).
+
+## Build and connect
+
+Run these commands from the root in an ESP-IDF 6.1 terminal. The application is `build/ltvox_s3.bin`. The full flash command writes the bootloader, partition table and application. Check existing data and the board layout first. Replace COM8 with your UART0 adapter.
 
 ~~~sh
-idf.py -B build_pdm -D LTVOX_PDM=ON build
+idf.py build
+idf.py -p COM8 flash monitor
 ~~~
 
-The application image is `build_pdm/ltvox_c3.bin`. The PDM bit clock is about 6.154 MHz. Playback runs about 0.16% faster than nominal. The driver keeps sending zero PCM after normal playback. A fresh build without the PDM option defaults to PWM.
+For an N8R8 board, build and flash with `idf.py -B build_n8 -D LTVOX_FLASH_8MB=ON -p COM8 flash monitor`. Use `-D LTVOX_PROFILE=compact` in a separate build directory to keep the decoder scratch in PSRAM. The default R8 profile uses 69,568 bytes of internal RAM for this scratch and stores the text workspace, prepacked weights and the PCM ring in PSRAM.
 
-## Connect and flash
-
-Use a 4 MiB board with QIO at 80 MHz. Check that GPIO10 is available. Follow the [filter schematic](../README.md#接线) for the amplifier's analog input. Share ground and start at low volume. Use UART0 at 115200 8N1 with UTF-8 text.
-
-Replace COM5 with the actual serial port. A full flash writes the bootloader, partition table and application. Back up important data and check the board layout, flash encryption and secure boot settings first.
-
-~~~sh
-idf.py -B build_pdm -p COM5 flash monitor
-~~~
-
-To update just the application on a board with a matching partition table, use `idf.py -B build_pdm -p COM5 app-flash monitor`. The supplied partition table places it at `0x10000`.
+The S3 UART0 pins are TX GPIO43 and RX GPIO44. Use 115200 8N1 and UTF-8. The PDM output on GPIO10 needs a [filter and amplifier](../README.md#接线). The [Chinese guide](../README.md) covers the SRAM-only and hybrid builds.
 
 ## Try the voices
 
@@ -44,7 +54,7 @@ Close IDF Monitor before starting the optional desktop console. Use Python 3.10 
 
 ~~~sh
 python -m pip install -r serial_assistant/requirements.txt
-python serial_assistant/monitor.py COM5
+python serial_assistant/monitor.py COM8
 ~~~
 
 - Click **读取** to read the current settings if you missed the startup prompt. **三人对话** plays the [three-speaker example](../examples/dialogue.txt). **长文…** loads a UTF-8 file such as the [weather forecast](../examples/weather.txt).
@@ -79,18 +89,4 @@ Standalone controls update subsequent speech until reset. Inline tags affect onl
 
 The shared weights and three voice files occupy 609,868 bytes. The pronunciation dictionary occupies 735,408 bytes. Use the model, voice files and fixed-point tables together.
 
-PDM uses a 1.6-second PCM ring. PWM uses a 2.6-second ring. Keep `/lead auto` for adaptive startup. Manual values are 200–1600 ms for PDM and 200–2400 ms for PWM, in steps of 25 ms. For continuous playback, queue lines early and check for `JOIN current`. Read the [model and memory details](model.md) and [UART protocol](protocol.md) in Chinese.
-
-## Board measurements
-
-ESP32-C3 at 160 MHz, integer PDM, automatic buffering. The [dialogue](../examples/dialogue.txt) and [weather forecast](../examples/weather.txt) passed a silent synthesis check before playback. Both matched the reference sample counts and CRC32 values.
-
-| Input | Audio | RTF | First PCM | Playback start | Missing samples |
-|---|---:|---:|---:|---:|---:|
-| Dialogue | 10.76 s | 0.5423 | 161.8 ms | 409.1 ms | 0 |
-| Chongqing weather · 02 | 36.67 s | 0.5424 | 224.3 ms | 499.8 ms | 0 |
-| Weather · live controls | 37.10 s | 0.5409 | 205.3 ms | 478.3 ms | 0 |
-
-The first playback attempt triggered a brownout. The table reports the subsequent run under the same power conditions. All three plays finished without an underrun or restart. The console received matching acknowledgements for all 15 live changes. Minimum free internal heap was 107,668 bytes.
-
-RTF divides synthesis time by nominal audio duration, excluding waits for buffer space or additional input. First PCM and playback start are timed from the device task start to the first PCM callback and audio driver start, respectively.
+The PCM ring holds 1.6 seconds. Keep `/lead auto` for adaptive startup. Compare `/kernel scalar` and `/kernel simd` with `python tools/board_test.py COM8 --reset scalar dialogue simd dialogue`. The [board measurements](benchmarks.md) include four memory profiles for the current component and playback results from the earlier R1 firmware. See the [model and memory details](model.md) and [UART protocol](protocol.md) in Chinese.

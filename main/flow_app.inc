@@ -1,14 +1,12 @@
 // Streaming frontend. All inference state belongs to the single main task.
 // The consumer sees only completed PCM16 through audio_stream_push().
-#include "flow_text.h"
-#include "engine/lt_control.h"
 #include <stdlib.h>
 
 enum { LINE_BYTES=4096, BLOCK=3200, PULL_MAX=96,
        START_SCAN=8*PULL_MAX };
 #if LTVOX_PDM
 enum { MAX_LEAD_MS=1600, RING_SAMPLES=SAMPLE_HZ*MAX_LEAD_MS/1000 };
-_Static_assert(RING_SAMPLES%C3_HOP==0 && RING_SAMPLES>=(int)BLOCK,
+_Static_assert(RING_SAMPLES%LTVOX_FRAME_SAMPLES==0 && RING_SAMPLES>=(int)BLOCK,
                "PDM ring must fit complete synthesis hops and /tone");
 #else
 enum { MAX_LEAD_MS=2400, RING_SAMPLES=41600 };
@@ -28,6 +26,7 @@ static struct {
     esp_err_t result;
 } job;
 
+static void poll_source(void);
 #include "tri_queue.inc"
 
 // A fully available modest Mandarin turn can replenish the audio ring
@@ -101,8 +100,7 @@ static uint8_t turn_reserve(const char *text,unsigned length)
 
 static void arm_when_ready(bool encoded, int rendering);
 
-// Keep stage boundaries visible to the offline RV32 instruction/cache tracer.
-void __attribute__((noinline)) ch8_flow_stage(int kind, int n)
+static void stage_event(int kind, int n)
 {
     if(kind==0) job.voc_start=esp_timer_get_time();
     if(kind==1) job.voc_us+=esp_timer_get_time()-job.voc_start;
@@ -121,8 +119,8 @@ void __attribute__((noinline)) ch8_flow_stage(int kind, int n)
         }
         if(kind==7){
             ++job.spans;
-            job.horizon=job.count/C3_HOP+(unsigned)n;
-            if(job.spans>1 && n>=100 && job.count>=45*C3_HOP)
+            job.horizon=job.count/LTVOX_FRAME_SAMPLES+(unsigned)n;
+            if(job.spans>1 && n>=100 && job.count>=45*LTVOX_FRAME_SAMPLES)
                 arm_when_ready(true,0);
         }
         if(kind==0 && job.short_line && job.horizon<=64 && job.parts==1 && job.spans==1)
@@ -202,13 +200,29 @@ static void arm_when_ready(bool encoded, int rendering)
 {
     if(job.result!=ESP_OK)return;
     uint32_t target;
+#if LTVOX_SIMD
+    // Use the measured single-core budget only once the encoder has
+    // reported a horizon. Keep full reserves for queued live commands
+    // and when an outstanding input packet could starve the producer.
+    if(job.spans && ltvox_kernel(-1) && ltvox_packed(-1) &&
+       !live.queued && !live.pending && !live.claimed &&
+       (!source || (!source->left && !source->in_flight) ||
+        (source->scanned && source->avail>=4*PULL_MAX))){
+        const unsigned frames=(job.dense || job.parts>1 || job.horizon<48)?20:12;
+        if(job.count>=frames*LTVOX_FRAME_SAMPLES){
+            job.result=audio_stream_arm();
+            if(job.result==ESP_OK){job.armed=true;job.lead=job.count;}
+            return;
+        }
+    }
+#endif
     if(job.dense){
 #if LTVOX_PDM
         // Once a single long span has been encoded it can build up
         // reserve while playing. Keep the higher fallback for a dense
         // second language behind a greeting or a queued next line.
         if(job.parts!=1 || job.horizon<320 || live.queued || live.pending ||
-           live.claimed || job.count<80*C3_HOP)return;
+           live.claimed || job.count<80*LTVOX_FRAME_SAMPLES)return;
 #else
         return;
 #endif
@@ -239,7 +253,7 @@ static void arm_when_ready(bool encoded, int rendering)
         else if(job.horizon>=150)reserve=96;
         else if(job.horizon>=135)reserve=112;
         else return;
-        if(job.count<reserve*C3_HOP)return;
+        if(job.count<reserve*LTVOX_FRAME_SAMPLES)return;
     }
 #endif
     if(live.queued){
@@ -256,20 +270,20 @@ static void arm_when_ready(bool encoded, int rendering)
     // One long span can refill while playing. Keep the original reserve
     // for shorter final spans so another line can still join the stream.
     else if(!job.dense && job.spans==1 && job.parts==1 && job.horizon>=248)
-        target=20u*C3_HOP;
+        target=20u*LTVOX_FRAME_SAMPLES;
     else if(reserve)
-        target=reserve*C3_HOP;
+        target=reserve*LTVOX_FRAME_SAMPLES;
     // A small complete mixed-language plan cannot hide a long encoder.
     // With more input pending, require a longer greeting and more reserve.
     else if(!job.dense && job.final_plan && job.parts>=2 &&
             job.phones<=55 && job.horizon>=68)
-        target=36u*C3_HOP;
+        target=36u*LTVOX_FRAME_SAMPLES;
     else if(!job.dense && mixed_lead)
-        target=(job.horizon<=72 ? 52u : job.horizon<80 ? 48u : 42u)*C3_HOP;
+        target=(job.horizon<=72 ? 52u : job.horizon<80 ? 48u : 42u)*LTVOX_FRAME_SAMPLES;
 #endif
-    else if(job.phones>=100)target=64*C3_HOP;
-    else if(rendering && job.count>=16*C3_HOP &&
-            job.count/C3_HOP+(unsigned)rendering+3>=job.horizon){
+    else if(job.phones>=100)target=64*LTVOX_FRAME_SAMPLES;
+    else if(rendering && job.count>=16*LTVOX_FRAME_SAMPLES &&
+            job.count/LTVOX_FRAME_SAMPLES+(unsigned)rendering+3>=job.horizon){
         // The short line's final acoustic block is ready. The vocoder
         // can run while the preceding 16 frames are already playing.
         target=job.count;
@@ -277,11 +291,11 @@ static void arm_when_ready(bool encoded, int rendering)
         // 36 frames is above the tightest startup gap in a continuous
         // encoded span. Don't wait for its next vocoder batch if the
         // previous span has already supplied this much.
-        target=(encoded || job.spans==1 ? 36u : 50u)*C3_HOP;
+        target=(encoded || job.spans==1 ? 36u : 50u)*LTVOX_FRAME_SAMPLES;
     }else{
         // Avoid starting on a tiny introduction with a costly encoder
         // immediately following it. For short scripts, wait into span 2.
-        target=(job.spans>1?72u:96u)*C3_HOP;
+        target=(job.spans>1?72u:96u)*LTVOX_FRAME_SAMPLES;
     }
     if(job.count<target)return;
     job.result=audio_stream_arm();
@@ -291,9 +305,9 @@ static void arm_when_ready(bool encoded, int rendering)
     }
 }
 
-static int push_pcm(void *ctx, const int16_t *x, int n)
+static esp_err_t push_pcm(const int16_t *x, size_t n, void *ctx)
 {
-    if(n!=C3_HOP || job.count>UINT32_MAX-C3_HOP || job.result!=ESP_OK)return -1;
+    if(n!=LTVOX_FRAME_SAMPLES || job.count>UINT32_MAX-LTVOX_FRAME_SAMPLES || job.result!=ESP_OK)return -1;
     if(!job.count)job.first=esp_timer_get_time()-job.start;
     job.crc=esp_rom_crc32_le(job.crc,(const uint8_t*)x,n*sizeof(*x));
     if(job.play){
@@ -303,28 +317,27 @@ static int push_pcm(void *ctx, const int16_t *x, int n)
     job.count+=n;
     if(job.play && !job.armed){
         if(job.count>=job.lead)job.armed=true;
-        else if(!lead_override && job.count>=20*C3_HOP){
+        else if(!lead_override && job.count>=12*LTVOX_FRAME_SAMPLES){
             arm_when_ready(false,0);
             if(job.result!=ESP_OK)return -1;
         }
     }
     // Drain short control messages every 50 ms of generated speech.
-    if(job.count%(4*C3_HOP)==0 && job.count%BLOCK!=0)poll_source();
-    if(job.count%BLOCK==0){
-        ch8_service();
-    }
-    return 0;
+    if(job.count%(4*LTVOX_FRAME_SAMPLES)==0 && job.count%BLOCK!=0)poll_source();
+    return ESP_OK;
 }
+
+static const ltvox_console_hooks_t console_hooks = {
+    .poll = poll_source, .stage = stage_event,
+    .voice_pending = console_voice_pending,
+    .voice_can_switch = console_voice_can_switch,
+    .voice_applied = console_voice_applied,
+};
 
 static void speak_flow(const char *text,uint32_t length,bool play)
 {
-    const Ch8Voice voice={
-        ch8_acoustic,(size_t)(ch8_acoustic_end-ch8_acoustic),
-        ch8_vocoder,(size_t)(ch8_vocoder_end-ch8_vocoder),
-        ch8_lex,(size_t)(ch8_lex_end-ch8_lex)
-    };
     Input input={.left=length,.total=length};
-    Ch8Utterance stat={0};
+    ltvox_stats_t stat={0};
     audio_stream_stats_t meter={0};
     memset(&job,0,sizeof(job));
     job.lead=lead_override ? lead_override : JOIN_DENSE;
@@ -358,7 +371,7 @@ static void speak_flow(const char *text,uint32_t length,bool play)
     hints=0;
     live.rendering=play;
     if(text)live_begin();
-    last_yield=job.start=esp_timer_get_time();
+    job.start=esp_timer_get_time();
     int64_t ready=0,append_wait_us=0;
     uint64_t chunks=0;
     uint32_t min_before_tail=UINT32_MAX;
@@ -368,15 +381,17 @@ static void speak_flow(const char *text,uint32_t length,bool play)
         live.base=before;
         live.rendering=play;
         live.pending=0;
-        rc=ch8_voice_select(default_voice);
-        if(rc)break;
-        if(text){
-            rc=ch8_say_utf8(&voice,text,length,3,work,C3_WORK_BYTES,push_pcm,NULL,&stat);
-        }else{
-            source=&input;
-            rc=ch8_say_source(&voice,read_source,&input,3,work,C3_WORK_BYTES,push_pcm,NULL,&stat);
-            source=NULL;
-        }
+        source=text?NULL:&input;
+        const ltvox_request_t request={
+            .text=text, .bytes=text?length:0,
+            .read=text?NULL:read_source, .source=source,
+            .output=push_pcm, .voice=default_voice, .disable_prefetch=!prefetch,
+        };
+        esp_err_t result=ltvox_synthesize_live(&request,&stat,&console_hooks);
+        source=NULL;
+        hints+=stat.prefetches;
+        rc=stat.engine_status;
+        if(!rc && result!=ESP_OK)rc=-15;
         live.rendering=false;
         finish_claim();
         ready=esp_timer_get_time()-job.start;
@@ -449,7 +464,7 @@ static void speak_flow(const char *text,uint32_t length,bool play)
            (unsigned)uxTaskGetStackHighWaterMark(NULL),chunks);
     printf("STAGES text_acoustic_us=%" PRId64 " vocoder_us=%" PRId64
            " frames=%" PRIu32 " preload=%u hints=%u\n",
-           ready-append_wait_us-job.voc_us,job.voc_us-meter.wait_us,job.count/C3_HOP,(unsigned)prefetch,hints);
+           ready-append_wait_us-job.voc_us,job.voc_us-meter.wait_us,job.count/LTVOX_FRAME_SAMPLES,(unsigned)prefetch,hints);
     if(play){
         bool ok=job.result==ESP_OK && !meter.underrun_samples && meter.played==job.count;
         printf("PLAY %s samples=%" PRIu32 " elapsed_us=%" PRId64 " start_us=%" PRId64
@@ -466,6 +481,18 @@ static void speak_flow(const char *text,uint32_t length,bool play)
 
 static void run_command(void)
 {
+    if(!strcmp(line,"/packed") || !strcmp(line,"/packed on") || !strcmp(line,"/packed off")){
+        const int mode=!strcmp(line,"/packed")?-1:!strcmp(line,"/packed on");
+        printf("PACKED %s\n",ltvox_packed(mode)?"on":"off");
+        return;
+    }
+    if(!strcmp(line,"/kernel") || !strcmp(line,"/kernel scalar") ||
+       !strcmp(line,"/kernel simd")){
+        const int mode=!strcmp(line,"/kernel")?-1:!strcmp(line,"/kernel simd");
+        int actual=ltvox_kernel(mode);
+        printf("KERNEL %s\n",actual?"simd":"scalar");
+        return;
+    }
     if(!strcmp(line,"/ctrl")){control_status();return;}
     if(control_line(line))return;
     unsigned id=bare_voice(line);
@@ -523,10 +550,25 @@ static void run_command(void)
 
 void app_main(void)
 {
-    ESP_ERROR_CHECK(ch8_sample_rate()==SAMPLE_HZ && ch8_voice_bytes()<=C3_WORK_BYTES
-                    ? ESP_OK : ESP_ERR_INVALID_SIZE);
-    ring=heap_caps_malloc(RING_SAMPLES*sizeof(*ring),MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+    const ltvox_config_t config={.memory=LTVOX_DEMO_MEMORY,.use_caller_task=true};
+    ESP_ERROR_CHECK(ltvox_init(&config));
+    ltvox_info_t info;
+    ESP_ERROR_CHECK(ltvox_get_info(&info));
+    const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+#if LTVOX_PSRAM_RING
+    const uint32_t ring_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#else
+    const uint32_t ring_caps = internal;
+#endif
+    ring=heap_caps_aligned_alloc(16,RING_SAMPLES*sizeof(*ring),ring_caps);
     ESP_ERROR_CHECK(ring?ESP_OK:ESP_ERR_NO_MEM);
+    printf("S3 cores=%d kernel=%d packed=%u\n",CONFIG_FREERTOS_NUMBER_OF_CORES,ltvox_kernel(-1),
+           (unsigned)info.packed_bytes);
+    printf("LTVOX S3 work=%u@%s ring=%u@%s tile_extra=%u sram_free=%u psram_free=%u simd=%u\n",
+           (unsigned)info.workspace_bytes,info.workspace_in_psram?"PSRAM":"SRAM",
+           (unsigned)(RING_SAMPLES*sizeof(*ring)),esp_ptr_external_ram(ring)?"PSRAM":"SRAM",
+           (unsigned)info.extra_internal_bytes,(unsigned)heap_caps_get_free_size(internal),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)info.simd);
 #if LTVOX_PDM
 #if LTVOX_PDM_EXACT
     enum { exact=1,pdm=6144000 };
@@ -544,7 +586,7 @@ void app_main(void)
 #endif
     for(;;){
         if(live.queued){dequeue_live();speak_flow(line,strlen(line),true);continue;}
-        puts("READY /demo /long /tone /bench /read N /test N /lead ms|auto /prefetch on|off [01][02][03] or UTF-8 (4096 bytes) /ctrl m=6");
+        puts("READY /demo /long /tone /bench /read N /test N /lead ms|auto /kernel /packed /prefetch on|off [01][02][03] or UTF-8 (4096 bytes) /ctrl m=6");
         fflush(stdout);
         // Preserve the prefix of a command that straddled audio EOS.
         size_t count=live.rx.n;

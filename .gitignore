@@ -1,4 +1,11 @@
 /build*/
+/dist/
+/examples/*/build*/
+/examples/*/sdkconfig
+/examples/*/sdkconfig.old
+/tests/*/build*/
+/tests/*/sdkconfig
+/tests/*/sdkconfig.old
 /sdkconfig
 /sdkconfig.old
 /dependencies.lock
@@ -13,3 +20,7 @@ __pycache__/
 Thumbs.db
 /serial_assistant/serial_logs/
 /serial-logs/
+/sdkconfig.sram
+/sdkconfig.hybrid
+/sdkconfig.*.old
+/sdkconfig.compact

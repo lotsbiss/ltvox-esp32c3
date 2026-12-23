@@ -32,7 +32,7 @@ static bool ascii_letter(unsigned char c)
 static unsigned voice_width(const char* s,size_t n)
 {
     if(n>=4 && s[0]=='[' && s[1]=='0' && s[2]>='1' && s[2]<='3' && s[3]==']')return 4;
-    return n && (unsigned char)*s==0xe3 && ch8_cn_role(s,n)?CH8_CN_TAG_BYTES:0;
+    return n && (unsigned char)*s==0xe3 ? ltvox_cn_tag_width(s,n) : 0;
 }
 
 // Valid controls carry no phones. Do not charge their digits as speech.
@@ -176,7 +176,7 @@ static void enqueue_live(const char *p,unsigned n)
     unsigned id=bare_voice(p);
     if(id){choose_voice(id);return;}
     if(p[0]=='/')puts("LIVE_REJECT wait for READY before slash commands");
-    else if(ch8_validate_tags(p,n)!=0)puts("LIVE_REJECT invalid voice tags or empty text");
+    else if(ltvox_validate_tags(p,n)!=0)puts("LIVE_REJECT invalid voice tags or empty text");
     else if(live.queued==LIVE_DEPTH)puts("LIVE_REJECT queue full");
     else {
         unsigned idx=(live.rd+live.queued)%LIVE_DEPTH;
@@ -195,7 +195,7 @@ static void live_begin(void)
     fflush(stdout);
 }
 
-// Nonblocking and bounded: ch8_service(), the PCM producer, and waiting
+// Nonblocking and bounded: the synthesis service hook, the PCM producer, and waiting
 // for an audio timer may all visit this function from the same task.
 static void poll_live(void)
 {
@@ -246,14 +246,14 @@ static void finish_claim(void)
 // Re-encoding a live span can cost hundreds of milliseconds before
 // the decoder produces another frame. Leave requests pending while
 // the FIFO is low. A new text span can still claim them at no replay cost.
-bool ch8_voice_can_switch(unsigned phones)
+static bool console_voice_can_switch(unsigned phones)
 {
     if(!job.armed)return true;
     const uint32_t reserve=12160u+88u*phones; // 760 ms + 5.5 ms per phone
     return audio_stream_queued()>=reserve;
 }
 
-unsigned ch8_voice_pending(void)
+static unsigned console_voice_pending(void)
 {
     finish_claim();
     poll_source();
@@ -263,9 +263,9 @@ unsigned ch8_voice_pending(void)
     return id;
 }
 
-// offset is relative to a single ch8_say invocation, while the stream
+// offset is relative to a single ltvox_synthesize_live invocation, while the stream
 // timebase also includes any earlier lines in this same dialogue.
-void ch8_voice_applied(unsigned id,unsigned offset)
+static void console_voice_applied(unsigned id,unsigned offset)
 {
     live.claimed=0;
     uint32_t sample=live.base+offset;
@@ -318,8 +318,8 @@ static int64_t expected_elapsed_us(uint32_t played,uint32_t underrun)
 #if LTVOX_PDM
     // Two 100-point DMA blocks per hop. Round the final partial block
     // up, then account for one complete hop of zero PCM for the filter.
-    const int64_t dma_samples=C3_HOP/2;
-    n=((n+dma_samples-1)/dma_samples)*dma_samples+C3_HOP;
+    const int64_t dma_samples=LTVOX_FRAME_SAMPLES/2;
+    n=((n+dma_samples-1)/dma_samples)*dma_samples+LTVOX_FRAME_SAMPLES;
 #if LTVOX_PDM_EXACT
     return (n*125+1)/2;
 #else

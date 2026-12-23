@@ -1,4 +1,4 @@
-"""Transport-independent sender for the C3 /read protocol. No device I/O on import."""
+"""Transport-independent sender for the S3 /read protocol. No device I/O on import."""
 import re
 
 
@@ -42,7 +42,7 @@ class PullSender:
             while pos < len(data):
                 n = write(data[pos:])
                 if type(n) is not int or not 0 < n <= len(data) - pos:
-                    raise OSError("Incomplete C3 write")
+                    raise OSError("Incomplete S3 write")
                 pos += n
         except Exception as exc:
             self._stop(str(exc) or 'Write failed')

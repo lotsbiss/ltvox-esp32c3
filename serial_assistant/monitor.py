@@ -14,7 +14,7 @@ from prosody import Settings, format_tags
 from control_panel import ControlPanel
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("port", nargs="?", help="COM port or device path, e.g. COM5 or /dev/ttyUSB0")
+parser.add_argument("port", nargs="?", help="COM port or device path, e.g. COM8 or /dev/ttyUSB0")
 parser.add_argument("--log-dir", type=Path, help="Optional local directory for UTF-8 TX/RX logs")
 args = parser.parse_args()
 log = None
@@ -26,7 +26,7 @@ try:
 except Exception:
     pass
 app = tk.Tk()
-app.title('LtVox 轻语  ·  ESP32-C3 三声线')
+app.title('LtVox 轻语  ·  ESP32-S3 三声线')
 app.configure(bg='#edf2f7')
 settings = Settings()
 font = ('Microsoft YaHei UI', 10)
@@ -51,7 +51,7 @@ def button(parent, title, fn, primary=False):
 
 top = tk.Frame(app, bg='#14283e', padx=17, pady=12)
 top.pack(fill='x')
-tk.Label(top, text='LtVox 轻语  /  ESP32-C3', font=('Segoe UI', 15, 'bold'),
+tk.Label(top, text='LtVox 轻语  /  ESP32-S3', font=('Segoe UI', 15, 'bold'),
          bg='#14283e', fg='white').pack(side='left')
 status = tk.Label(top, text='未连接', bg='#14283e', fg='#ffd69a', font=font)
 status.pack(side='right')
