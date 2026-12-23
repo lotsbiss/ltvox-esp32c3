@@ -19,8 +19,8 @@
                 u+=2;
             }else{
                 block.up.triple(vec,row(p-g),row(p),row(p+g));
-                silu24(vec,160);
-                aw.work->temp.pack(vec,160);
+                silu24(vec,block.up.o);
+                aw.work->temp.pack(vec,block.up.o);
                 block.down.apply(vec,aw.work->temp.view());
                 accum24(vec,aw.skip[skipoff+p%skipspan].view(),144);
                 item[u].pack(vec,144);

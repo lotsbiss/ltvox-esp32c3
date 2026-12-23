@@ -1,7 +1,15 @@
 // All UART state lives on the main task. One complete acknowledged line
 // fits in the UART FIFO, even with CRLF. Longer input uses /read's PULL.
 enum { LIVE_BYTES=96, LIVE_DEPTH=4, JOIN_GUARD=SAMPLE_HZ*1200/1000,
-       JOIN_DENSE=SAMPLE_HZ*2300/1000, JOIN_DENSE_APPEND=SAMPLE_HZ*2400/1000 };
+#if LTVOX_PDM
+       JOIN_DENSE=SAMPLE_HZ*1525/1000, JOIN_DENSE_APPEND=SAMPLE_HZ*1500/1000,
+       JOIN_MIN=SAMPLE_HZ*600/1000 };
+#else
+       JOIN_DENSE=SAMPLE_HZ*2300/1000, JOIN_DENSE_APPEND=SAMPLE_HZ*2400/1000,
+       JOIN_MIN=JOIN_GUARD };
+#endif
+_Static_assert((int)JOIN_DENSE<=(int)RING_SAMPLES && (int)JOIN_DENSE_APPEND<=(int)RING_SAMPLES,
+               "unreachable prefill or join threshold");
 typedef struct {
     char data[LIVE_BYTES+1];
     unsigned n;
@@ -21,6 +29,21 @@ static bool ascii_letter(unsigned char c)
     return (c>='A' && c<='Z') || (c>='a' && c<='z');
 }
 
+static unsigned voice_width(const char* s,size_t n)
+{
+    if(n>=4 && s[0]=='[' && s[1]=='0' && s[2]>='1' && s[2]<='3' && s[3]==']')return 4;
+    return n && (unsigned char)*s==0xe3 && ch8_cn_role(s,n)?CH8_CN_TAG_BYTES:0;
+}
+
+// Valid controls carry no phones. Do not charge their digits as speech.
+// Keep voice_width() separate: a control must never select a speaker.
+static unsigned control_width(const char *s,size_t n)
+{
+    if(!n || *s!='[')return 0;
+    int count=lt_ctrl_parse(s,n,true,NULL);
+    return count>0 ? (unsigned)count : 0u;
+}
+
 // Spellings and numbers can expand even one short UART packet to almost
 // 256 phones. Voice tags consume no encoder time. This is a conservative
 // admission heuristic, not a change to text normalization or pronunciation.
@@ -28,12 +51,18 @@ static uint32_t spelling_budget(const char *text,unsigned length)
 {
     enum { THRESHOLD=12 };
     uint16_t positions[THRESHOLD];
-    unsigned score=0;
+    unsigned score=0,run=0;
     for(const char *p=text,*end=text+length;p<end;++p){
-        if(*p=='[' && end-p>=4 && p[1]=='0' && p[2]>='1' && p[2]<='3' && p[3]==']'){
-            p+=3;
+        unsigned width=voice_width(p,end-p);
+        if(!width)width=control_width(p,end-p);
+        if(width){
+            run=0;
+            p+=width-1;
             continue;
         }
+        // A long unknown lower-case token may also be spelled out.
+        if(!ascii_letter(*p))run=0;
+        else if(++run>=20)return JOIN_DENSE;
         if((*p>='0' && *p<='9') || (*p>='A' && *p<='Z') ||
            (ascii_letter(*p) && (p==text || !ascii_letter(p[-1])) &&
             (p+1==end || !ascii_letter(p[1])))){
@@ -49,7 +78,32 @@ static uint32_t spelling_budget(const char *text,unsigned length)
 
 static uint32_t join_guard(const char *text)
 {
-    return spelling_budget(text,(unsigned)strlen(text));
+    unsigned n=(unsigned)strlen(text);
+    uint32_t guard=spelling_budget(text,n);
+#if LTVOX_PDM
+    if(guard==JOIN_DENSE)return guard;
+    // Size is in UTF-8 bytes. Use the shorter windows only for a small
+    // number of Han characters or a few English words. An unknown word
+    // can expand into letter names even if all letters are lowercase.
+    // Count both classes. A short run of spelled letters followed by
+    // a number can require more work than either would on its own.
+    unsigned latin=0,digits=0,body=n;
+    for(unsigned i=0;i<n;++i){
+        unsigned width=voice_width(text+i,n-i);
+        if(!width){
+            width=control_width(text+i,n-i);
+            body-=width;
+        }
+        if(width){i+=width-1;continue;}
+        latin+=ascii_letter(text[i]);
+        digits+=text[i]>='0' && text[i]<='9';
+    }
+    if(body<=24 && latin<=4 && digits<=4)return JOIN_MIN;
+    if(body<=48 && latin<=8 && digits<=5)return SAMPLE_HZ*900/1000;
+    if(latin>=6 && digits>=6)return JOIN_DENSE;
+    if(latin>=12 || digits>=8)return SAMPLE_HZ*1375/1000;
+#endif
+    return guard;
 }
 
 // Accept only a whole tag surrounded by optional horizontal whitespace.
@@ -57,9 +111,11 @@ static uint32_t join_guard(const char *text)
 static unsigned bare_voice(const char *p)
 {
     while(*p==' '||*p=='\t')++p;
-    if(p[0]!='['||p[1]!='0'||p[2]<'1'||p[2]>'3'||p[3]!=']')return 0;
-    unsigned id=(unsigned)(p[2]-'0');
-    p+=4;
+    if(*p!='[' && (unsigned char)*p!=0xe3)return 0;
+    unsigned width=voice_width(p,strlen(p));
+    if(!width)return 0;
+    unsigned id=(unsigned)(p[width==4?2:4]-'0');
+    p+=width;
     while(*p==' '||*p=='\t')++p;
     return *p?0:id;
 }
@@ -74,8 +130,49 @@ static void choose_voice(unsigned id)
     fflush(stdout);
 }
 
+// Acknowledge persisted defaults, not a line's temporary inline settings.
+// An ACK means accepted; existing queued samples are never rewritten.
+static void control_status(void)
+{
+    const lt_control_t *d=&lt_ctrl_default;
+    printf("CTRL OK [s%u][t%u][e%u][p%u][c%u][w%u][j%u][b%u][f%u][m%u]\n",
+           (unsigned)d->s,(unsigned)d->t,(unsigned)d->e,(unsigned)d->p,
+           (unsigned)d->c,(unsigned)d->w,(unsigned)d->j,(unsigned)d->b,
+           (unsigned)d->f,(unsigned)d->m);
+    fflush(stdout);
+}
+
+// Apply a complete controls-only line atomically. Commit nothing on a
+// malformed tag or an inline text/voice line. During live synthesis,
+// preserve every unrelated field that was overridden by an inline tag.
+static bool control_line(const char *p)
+{
+    while(*p==' '||*p=='\t')++p;
+    if(*p!='[')return false;
+    size_t left=strlen(p);
+    lt_control_t defaults=lt_ctrl_default,active=lt_ctrl_current;
+    do {
+        const int width=lt_ctrl_parse(p,left,true,&defaults);
+        if(!width)return false;
+        if(width<0){
+            puts("CTRL REJECT");
+            fflush(stdout);
+            return true;
+        }
+        lt_ctrl_parse(p,(size_t)width,true,&active);
+        p+=width;
+        left-=(size_t)width;
+        while(left && (*p==' '||*p=='\t')){++p;--left;}
+    }while(left);
+    lt_ctrl_default=defaults;
+    lt_ctrl_apply(&active);
+    control_status();
+    return true;
+}
+
 static void enqueue_live(const char *p,unsigned n)
 {
+    if(control_line(p))return;
     unsigned id=bare_voice(p);
     if(id){choose_voice(id);return;}
     if(p[0]=='/')puts("LIVE_REJECT wait for READY before slash commands");
@@ -184,13 +281,14 @@ void ch8_voice_applied(unsigned id,unsigned offset)
 // never inserts silence, and can be preempted by an arriving utterance.
 static esp_err_t listen_for_append(void)
 {
-    if(live.queued||audio_stream_queued()<=JOIN_GUARD)return ESP_OK;
+    if(live.queued||audio_stream_queued()<=JOIN_MIN)return ESP_OK;
     esp_err_t rc=audio_stream_arm();
     if(rc!=ESP_OK)return rc;
+    if(!job.armed)job.lead=job.count;
     job.armed=true;
     uint32_t prev=audio_stream_queued();
     int64_t last=esp_timer_get_time();
-    while(!live.queued && prev>JOIN_GUARD){
+    while(!live.queued && prev>JOIN_MIN){
         vTaskDelay(1);
         poll_live();
         uint32_t now=audio_stream_queued();

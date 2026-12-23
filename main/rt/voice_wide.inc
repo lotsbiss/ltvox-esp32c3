@@ -1,27 +1,51 @@
-// Included inside VocScratch. The first four spectral rows use the
-// rendering scratch. Other rows stay in WideOut until their render turn.
+// Included inside VocScratch. Keep 32 encoder rows and two spectral passes.
+// The stem panel is dead before the 16 spectra overwrite the encoder.
 static constexpr int WIDE_ROWS=32, SPECTRAL_ROWS=16;
 struct WideCore {
     I hidden[WIDE_ROWS][96],buf[WIDE_ROWS][128],in[(WIDE_ROWS+2)*40];
     Row<128> packed[WIDE_ROWS];
     QuadPlan<160> plan[WIDE_ROWS/4];
+    U panel[128*PANEL/sizeof(U)];
     static void* operator new(size_t,void* p)noexcept{return p;}
 };
-struct WideOut {
-    I corr[SPECTRAL_ROWS-4][384],env[SPECTRAL_ROWS-4][514];
+struct SpectralPlan {
     QuadPlan<160> plan[SPECTRAL_ROWS/4];
     static void* operator new(size_t,void* p)noexcept{return p;}
 };
+struct WideOut {
+#ifdef CH8_C3_FLOW
+    I corr[SPECTRAL_ROWS][384],env[SPECTRAL_ROWS][514];
+#else
+    I corr[SPECTRAL_ROWS-4][384],env[SPECTRAL_ROWS-4][514];
+    QuadPlan<160> plan[SPECTRAL_ROWS/4];
+#endif
+    static void* operator new(size_t,void* p)noexcept{return p;}
+};
+struct Inputs {
+    Row<96> head[SPECTRAL_ROWS];
+    Row<36> basis[SPECTRAL_ROWS];
+    static void* operator new(size_t,void* p)noexcept{return p;}
+};
+struct SpectralPanel {
+    U panel[96*PANEL/sizeof(U)];
+    static void* operator new(size_t,void* p)noexcept{return p;}
+};
 struct Wide {
-    Row<96> head[WIDE_ROWS];
-    Row<36> basis[WIDE_ROWS];
+    static_assert(WIDE_ROWS==2*SPECTRAL_ROWS && SPECTRAL_ROWS%4==0);
+    // Once the first 16 rows have rendered, only the second set of
+    // projection inputs remains live. Reuse the first set for weights.
+    union {Inputs first; SpectralPanel second_panel;};
+    Inputs second;
     I hz[WIDE_ROWS+1],voiced[WIDE_ROWS];
+    union {WideCore core; WideOut out;};
+    static void* operator new(size_t,void* p)noexcept{return p;}
+};
+struct Projector {
     View src[WIDE_ROWS];
     I* dst[WIDE_ROWS];
-    // Only the encoder needs all eight projection quads. The two spectral
-    // projections use at most four, after the encoder has released core.
-    static_assert(WIDE_ROWS%4==0 && SPECTRAL_ROWS%4==0);
-    union {WideCore core; WideOut out;};
+#ifdef CH8_C3_FLOW
+    Frame keep[2]; // last encoded frame and its lookahead
+#endif
     static void* operator new(size_t,void* p)noexcept{return p;}
 
     // Complete four timesteps together. Each column uses the same scale and
@@ -68,7 +92,7 @@ struct Wide {
 
     // Keep time quads independent. Changing only the order of panels
     // reuses every weight across all quads, with ordinary P16 bounds.
-    __attribute__((noinline,section(".iram1.ch8_vproj"))) void project(const Affine& map,int count,QuadPlan<160>* plan){
+    __attribute__((noinline,noclone,section(".iram1.ch8_vproj"))) void project(const Affine& map,int count,QuadPlan<160>* plan){
         if(count==1){map.apply(dst[0],src[0]);return;}
         const int k=map.n;
         ch8_preload(map.w,k*imin(PANEL,map.o));
@@ -104,18 +128,21 @@ struct Wide {
             }
         }
     }
-    __attribute__((noinline)) void encode(const VocModel& m,const Frame* frames,
+    __attribute__((noinline)) void encode(Wide& w,const VocModel& m,const Frame* frames,
                                            int start,int total,int count){
-        auto& a=*new(&core) WideCore;
+        auto& a=*new(&w.core) WideCore;
+        bind_panel(a.panel,sizeof(a.panel));
+        auto& first=*new(&w.first) Inputs;
         for(int i=0;i<count+2;i++){
             const int t=start+i-1;
             I *row=a.in+i*40;
             if(t<0||t>=total){for(int c=0;c<40;c++)row[c]=0;}
             else input(m,frames[t],row);
-            if(i>0)hz[i-1]=pitch(frames[imin(total-1,t)]);
+            if(i>0)w.hz[i-1]=pitch(frames[imin(total-1,t)]);
             if(i>0 && i<=count){
-                voiced[i-1]=(row[1]+ONE)/2;
-                basis[i-1].pack(row+2,36);
+                w.voiced[i-1]=(row[1]+ONE)/2;
+                auto& rows=i<=SPECTRAL_ROWS?first:w.second;
+                rows.basis[(i-1)%SPECTRAL_ROWS].pack(row+2,36);
             }
             // Overlapping three-frame windows share the same clipped values.
             // Keep the basis input unclipped, then clip the stem data once.
@@ -143,68 +170,80 @@ struct Wide {
             for(int i=0;i<count;i++)for(int j=0;j<96;j++)a.hidden[i][j]+=a.buf[i][j];
         }
         for(int i=0;i<count;i++){
-            m.norm.apply(a.hidden[i]);head[i].pack(a.hidden[i],96);
+            auto& rows=i<SPECTRAL_ROWS?first:w.second;
+            m.norm.apply(a.hidden[i]);rows.head[i%SPECTRAL_ROWS].pack(a.hidden[i],96);
         }
     }
 };
-static_assert(sizeof(Wide)<=60*1024 && alignof(Wide)<=16,"C3 wide vocoder arena");
 #ifdef CH8_C3_FLOW
-// [previous or placeholder, n output frames, optional lookahead].
-// At the left edge encode() sees t=-1 and fills its input with zero.
-// At the right edge it pads the last input with zero and holds F0.
-// Only the local array index restarts; phase, RNG and overlap persist.
-bool run_flow(const VocModel& m,VocState& s,const Frame* frames,int n,bool last,
-              int (*write)(void*,const H*,int),void* user){
-    if(!frames || n<1 || n>WIDE_ROWS)return false;
-    const int left=s.time!=0;
-    return run_wide(m,s,frames+(1-left),left+n+int(!last),n,write,user,left);
+// The first pass uses the future renderer table area for its weight panel.
+// The second uses the first pass's expired inputs, leaving the tables in RAM.
+// Only the renderer uses wave, fft and PCM, and only the projections use
+// SpectralPlan. The sink consumes PCM before returning to the next pass.
+template<class Fill>
+static bool render_flow(Wide& w,Projector& proj,void* work,VocModel& m,
+                        VocState& s,int count,int (*write)(void*,const H*,int),
+                        void* user,Fill fill){
+    auto& out=*new(&w.out) WideOut;
+    for(int at=0;at<count;at+=SPECTRAL_ROWS){
+        const int span=imin(SPECTRAL_ROWS,count-at);
+        auto& rows=at?w.second:w.first;
+        void* area=at?static_cast<void*>(&w.second_panel):static_cast<void*>(ch8_voc_buf);
+        auto& cache=*new(area) SpectralPanel;
+        bind_panel(cache.panel,sizeof(cache.panel));
+        auto& plan=*new(work) SpectralPlan;
+        for(int i=0;i<span;i++){
+            proj.src[i]=rows.basis[i].view();
+            proj.dst[i]=out.env[i];
+        }
+        proj.project(m.basis,span,plan.plan);
+        for(int i=0;i<span;i++){
+            proj.src[i]=rows.head[i].view();
+            proj.dst[i]=out.corr[i];
+        }
+        proj.project(m.head,span,plan.plan);
+        if(!at)fill(m);
+        auto& r=*new(work) VocScratch;
+        for(int i=0;i<span;i++){
+            const int k=i%4;
+            r.hz[k]=w.hz[at+i];r.hz[k+1]=w.hz[at+i+1];
+            r.voiced[k]=w.voiced[at+i];
+            if(write(user,r.render(m,s,k,out.corr[i],out.env[i]),HOP16))return false;
+        }
+    }
+    return true;
 }
-#endif
+#else
+struct WideBuffer {
+    Wide wide;
+    Projector proj;
+    static void* operator new(size_t,void* p)noexcept{return p;}
+};
+static_assert(sizeof(WideBuffer)<=60*1024 && alignof(WideBuffer)<=16,"C3 wide vocoder arena");
 bool run_wide(const VocModel& m,VocState& s,const Frame* frames,int total,int n,
-              int (*write)(void*,const H*,int),void* user
-#ifdef CH8_C3_FLOW
-              ,int start=-1
-#endif
-              ){
-#ifdef CH8_C3_FLOW
-    if(start<0)start=s.time;
-    if(!frames || !write || s.time<0 || start>total || n<0 || n>total-start)return false;
-#else
+              int (*write)(void*,const H*,int),void* user){
     if(!frames || !write || s.time<0 || s.time>total || n<0 || n>total-s.time)return false;
-#endif
-    // No transform is live during the neural projections. Rendering
-    // overwrites the FFT scratch only after both projections finish.
-    static_assert(sizeof(fft)>=128*PANEL);
-    bind_panel(fft,sizeof(fft));
-#ifdef CH8_C3_FLOW
-    // This prefix is released by the acoustic decoder between blocks.
-    // The frame queue must remain outside it while callbacks are active.
-    static_assert(sizeof(Wide)<=CH8_WIDE_BYTES,"shared acoustic prefix too small");
-    auto& w=*new(ch8_wide_buf) Wide;
-#else
-    auto& w=*new(ch8_voc_buf) Wide;
-#endif
+    auto& buf=*new(ch8_voc_buf) WideBuffer;
+    auto& w=buf.wide;
+    auto& p=buf.proj;
     while(n>0){
         const int count=imin(n,WIDE_ROWS);
-#ifdef CH8_C3_FLOW
-        w.encode(m,frames,start,total,count);
-        start+=count;
-#else
-        w.encode(m,frames,s.time,total,count);
-#endif
+        p.encode(w,m,frames,s.time,total,count);
         auto& out=*new(&w.out) WideOut;
+        bind_panel(fft,sizeof(fft));
         for(int at=0;at<count;at+=SPECTRAL_ROWS){
             const int span=imin(SPECTRAL_ROWS,count-at);
+            const auto& rows=at?w.second:w.first;
             for(int i=0;i<span;i++){
-                w.src[i]=w.basis[at+i].view();
-                w.dst[i]=i<4?env[i]:out.env[i-4];
+                p.src[i]=rows.basis[i].view();
+                p.dst[i]=i<4?env[i]:out.env[i-4];
             }
-            w.project(m.basis,span,out.plan);
+            p.project(m.basis,span,out.plan);
             for(int i=0;i<span;i++){
-                w.src[i]=w.head[at+i].view();
-                w.dst[i]=i<4?corr[i]:out.corr[i-4];
+                p.src[i]=rows.head[i].view();
+                p.dst[i]=i<4?corr[i]:out.corr[i-4];
             }
-            w.project(m.head,span,out.plan);
+            p.project(m.head,span,out.plan);
             for(int i=0;i<span;i++){
                 const int r=i%4;
                 hz[r]=w.hz[at+i];hz[r+1]=w.hz[at+i+1];
@@ -218,3 +257,4 @@ bool run_wide(const VocModel& m,VocState& s,const Frame* frames,int total,int n,
     }
     return true;
 }
+#endif

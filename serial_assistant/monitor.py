@@ -10,6 +10,8 @@ import tkinter as tk
 from tkinter import ttk, filedialog
 import serial
 from serial.tools import list_ports
+from prosody import Settings, format_tags
+from control_panel import ControlPanel
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("port", nargs="?", help="COM port or device path, e.g. COM5 or /dev/ttyUSB0")
@@ -26,8 +28,7 @@ except Exception:
 app = tk.Tk()
 app.title('LtVox 轻语  ·  ESP32-C3 三声线')
 app.configure(bg='#edf2f7')
-app.geometry(f'{min(1020, app.winfo_screenwidth()-60)}x{min(700, app.winfo_screenheight()-100)}')
-app.minsize(730, 430)
+settings = Settings()
 font = ('Microsoft YaHei UI', 10)
 app.option_add('*Font', font)
 link = None
@@ -69,6 +70,7 @@ toggle = button(bar, '连接', lambda: disconnect() if link else connect())
 toggle.pack(side='left')
 button(bar, '复位 RTS', lambda: reset()).pack(side='left', padx=7)
 button(bar, '清屏', lambda: clear()).pack(side='right')
+button(bar, '调节面板', lambda: toggle_controls()).pack(side='right', padx=6)
 scroll = tk.BooleanVar(value=True)
 tk.Checkbutton(bar, text='自动滚动', variable=scroll, bg='#edf2f7').pack(side='right', padx=8)
 bottom = tk.Frame(app, bg='#edf2f7')
@@ -88,12 +90,24 @@ button(row, '长文…', lambda: open_reader()).pack(side='left', padx=(0,7))
 entry = tk.Entry(row, relief='flat', font=('Microsoft YaHei UI', 11), bg='white')
 entry.pack(side='left', fill='x', expand=True, ipady=5, padx=(3,8))
 entry.insert(0,'你好！')
+entry.icursor('end')
 entry.bind('<Return>', lambda event: send(entry.get()))
 button(row, '发送 ↵', lambda: send(entry.get()), True).pack(side='right')
 footer = tk.Label(bottom, text='', fg='#50627a', bg='#edf2f7', anchor='w', font=('Microsoft YaHei UI',9))
 footer.pack(fill='x', pady=(7,0))
-panel = tk.Frame(app, bg='#101e30')
-panel.pack(fill='both', expand=True, padx=15)
+body = tk.Frame(app, bg='#edf2f7')
+body.pack(fill='both', expand=True, padx=15)
+side = ControlPanel(body, settings, {
+    'auto': lambda value: auto_controls(value),
+    'edit': lambda key, value: modify_control(key, value),
+    'reset': lambda: reset_controls(),
+    'read': lambda: read_controls(),
+    'apply': lambda: apply_controls(),
+    'insert': lambda: insert_controls(),
+})
+side.pack(side='right', fill='y', padx=(10, 0))
+panel = tk.Frame(body, bg='#101e30')
+panel.pack(side='left', fill='both', expand=True)
 out = tk.Text(panel, wrap='char', font=('Consolas',11), bg='#101e30', fg='#edf5ff',
               padx=13, pady=10, relief='flat', state='disabled', spacing3=3, height=8,
               selectbackground='#31577d', insertbackground='white')
@@ -103,6 +117,83 @@ sb.pack(side='right', fill='y')
 out.pack(side='left', fill='both', expand=True)
 for tag, color in [('time','#829ab4'),('RX','#64e4c4'),('TX','#ffcf80'),('SYS','#91bfff'),('ERR','#ff8989')]:
     out.tag_configure(tag, foreground=color)
+
+def toggle_controls():
+    if side.winfo_manager():
+        side.pack_forget()
+    else:
+        side.pack(side='right', before=panel, fill='y', padx=(10, 0))
+
+
+def refresh_controls():
+    side.refresh(link is not None)
+
+
+def modify_control(key, value):
+    settings.change(key, value)
+    refresh_controls()
+
+
+def auto_controls(value):
+    settings.set_auto(value)
+    refresh_controls()
+
+
+def reset_controls():
+    settings.reset()
+    refresh_controls()
+
+
+def read_controls():
+    if not link:
+        return show('ERR', '请先连接串口。')
+    if reader or live or settings.inflight or (flow_seen and not flow_ready):
+        return show('ERR', '请在播放完成并且设备空闲时读取参数。')
+    if settings.pending:
+        return show('ERR', '正在应用参数，请稍候。')
+    send('/ctrl')
+
+
+def apply_controls():
+    if not link:
+        return show('ERR', '请先连接串口。')
+    if not settings.supported:
+        return show('ERR', '请在设备空闲时点击「读取」，确认固件支持 /ctrl。')
+    if not settings.dirty:
+        return show('SYS', '当前没有未发送的修改。')
+    settings.apply()
+    refresh_controls()
+
+
+def insert_controls():
+    if entry.selection_present():
+        entry.icursor('sel.first')
+        entry.selection_clear()
+    entry.insert('insert', format_tags(settings.values))
+    entry.xview('insert')
+    entry.focus_set()
+
+
+def service_controls():
+    # Only send after processing *all* complete incoming messages for this tick.
+    # PULL data is raw: a single interleaved command would corrupt the text.
+    if settings.expired():
+        awaiting_control_failed()
+    if not link or pending or awaiting_ack or not (live or flow_ready):
+        return
+    if reader and (reader.sent != reader.size or not live):
+        return
+    command = settings.next_command()
+    if command:
+        send(command, control=True)
+
+
+def awaiting_control_failed():
+    global awaiting_ack
+    awaiting_ack = False
+    refresh_controls()
+    show('ERR', '参数确认超时，已取消待发设置。请等待设备空闲后读取。')
+
 
 def show(tag, value):
     stamp = datetime.now().strftime('%H:%M:%S.%f')[:-3]
@@ -135,18 +226,26 @@ def counts():
     if reader:
         hint = f'长文已发送 {reader.sent:,} / {reader.size:,} 字节，等待播放结束'
     if live:
-        hint = '等待设备确认' if awaiting_ack else '可换声或追加一行台词，最多 96 字节'
+        hint = '等待设备确认' if awaiting_ack else '可调节参数、换声或追加台词，最多 96 字节'
     logname = Path(log.name).name if log else '未启用'
-    footer.config(text=f'RX  {rx:,} B    TX  {tx:,} B     |     {hint}      |      日志  {logname}')
+    footer.config(wraplength=max(360, app.winfo_width()-40), text=f'RX  {rx:,} B    TX  {tx:,} B     |     {hint}      |      日志  {logname}')
 
 def clear_reader():
     global reader, flow_ready, flow_seen, live, awaiting_ack
     live = awaiting_ack = False
     reader = None
     flow_ready = flow_seen = False
+    settings.clear()
+    refresh_controls()
 
 def start_reader(text):
     global reader, tx, flow_ready
+    if link and (reason := settings.unsupported(text)):
+        show('ERR', reason)
+        return False
+    if settings.inflight or settings.pending:
+        show('ERR','请等待参数设置完成后再发送长文。')
+        return False
     if not link or not flow_ready or reader:
         show('ERR','请等待流式固件返回带 /read 的 READY。刚连接时可先点“测速”。')
         return False
@@ -168,15 +267,23 @@ def start_reader(text):
 
 def reader_response(line):
     global tx, reader, flow_ready, flow_seen, live, awaiting_ack
+    if line.startswith(('ESP-ROM:', 'Guru Meditation', 'assert failed')):
+        settings.clear()
+        refresh_controls()
+    elif line.startswith(('CTRL ', 'READY', 'LIVE_REJECT', 'REJECT')):
+        settings.receive(line)
+        if line.startswith('CTRL '):
+            awaiting_ack = False
+        refresh_controls()
     if line.startswith('LIVE READY ') and (not reader or reader.sent == reader.size):
-        live, awaiting_ack = True, False
+        live = True
     if line.startswith(('VOICE ', 'QUEUED ', 'LIVE_REJECT ')):
         awaiting_ack = False
-    if line.startswith(('READY','PCM ','REJECT','ESP-ROM:', 'Guru Meditation')):
+    if line.startswith(('READY','PCM ','REJECT','ESP-ROM:', 'Guru Meditation','assert failed','PLAY FAILED')):
         live = awaiting_ack = False
     if line.startswith('READY'):
         flow_ready = flow_seen = '/read N' in line
-    elif line.startswith(('ESP-ROM:', 'Guru Meditation')):
+    elif line.startswith(('ESP-ROM:', 'Guru Meditation', 'assert failed')):
         flow_ready = flow_seen = False
     if reader:
         try:
@@ -195,8 +302,8 @@ def reader_response(line):
 def open_reader():
     popup = tk.Toplevel(app)
     popup.title('长文朗读')
-    popup.geometry('680x460')
-    popup.minsize(460,300)
+    popup.geometry(f'{max(680, side.unit*44)}x460')
+    popup.minsize(max(500,side.unit*35),300)
     popup.transient(app)
     tk.Label(popup,text='粘贴文字或载入 UTF-8 文件。换行和标点会原样发送。',anchor='w').pack(fill='x', padx=14, pady=10)
     editor = tk.Text(popup,wrap='char',undo=True,relief='flat',padx=10,pady=10)
@@ -220,6 +327,15 @@ def open_reader():
         if start_reader(editor.get('1.0','end-1c')):
             popup.destroy()
     button(actions,'载入文件…',load_text).pack(side='left')
+    def add_tags(tags):
+        if editor.tag_ranges('sel'):
+            editor.mark_set('insert', 'sel.first')
+            editor.tag_remove('sel', '1.0', 'end')
+        editor.insert('insert', tags)
+        editor.see('insert')
+        editor.focus_set()
+    button(actions,'插入当前参数',lambda: add_tags(format_tags(settings.values))).pack(side='left',padx=6)
+    button(actions,'插入 [r]',lambda: add_tags('[r]')).pack(side='left')
     button(actions,'开始朗读',speak,True).pack(side='right')
     editor.focus_set()
 
@@ -236,6 +352,7 @@ def disconnect():
     decoder.reset()
     port.configure(state='normal')
     toggle.configure(text='连接')
+    refresh_controls()
     status.configure(text='未连接',fg='#ffd69a')
 
 def connect():
@@ -255,6 +372,7 @@ def connect():
         s.port = device
         s.open()
         link = s
+        refresh_controls()
         port.configure(state='disabled')
         toggle.configure(text='断开')
         status.configure(text=f'●  已连接   {device}   /   115200', fg='#74eac9')
@@ -262,15 +380,19 @@ def connect():
     except (OSError, ValueError) as exc:
         show('ERR',str(exc))
 
-def send(line):
+def send(line, *, control=False):
     global tx, flow_ready, awaiting_ack
     if not link:
         return show('ERR','请先连接')
+    if reason := settings.unsupported(line):
+        return show('ERR', reason)
+    if settings.inflight or (settings.pending and not control and not live):
+        return show('ERR','请等待参数指令确认后再发送。')
     if live:
         if awaiting_ack:
-            return show('ERR','请等待上一条换声或追加指令确认。')
+            return show('ERR','请等待上一条实时指令确认。')
         if line.startswith('/') or len(line.encode()) > 96 or '\n' in line or '\r' in line:
-            return show('ERR','朗读中只接收声线标签或单行台词，最多 96 字节。长文和命令请等待 READY。')
+            return show('ERR','朗读中只接收调节、声线标签或单行台词，最多 96 字节。长文和命令请等待 READY。')
     elif reader or (flow_seen and not flow_ready):
         return show('ERR','当前还在播放，请等待 READY。')
     if flow_seen and (len(line.encode()) > 96 or '\n' in line or '\r' in line):
@@ -282,6 +404,8 @@ def send(line):
         n = link.write(data)
         if n != len(data):
             raise OSError('串口只写入了部分数据')
+        settings.track(line)
+        refresh_controls()
         awaiting_ack = live
         flow_ready = False
         tx += n
@@ -334,7 +458,8 @@ def poll():
         except OSError as exc:
             show('ERR',str(exc))
             disconnect()
-    app.after(8 if reader else 25, poll)
+    service_controls()
+    app.after(8 if reader or settings.pending else 25, poll)
 
 
 def finish():
@@ -343,6 +468,14 @@ def finish():
         log.close()
     app.destroy()
 
+app.update_idletasks()
+unit = side.unit
+minimum_w = max(bar.winfo_reqwidth(), bottom.winfo_reqwidth(), side.winfo_reqwidth() + 360) + 34
+minimum_h = top.winfo_reqheight() + bar.winfo_reqheight() + bottom.winfo_reqheight() + side.winfo_reqheight() + 60
+available_w = max(730, app.winfo_screenwidth() - 40)
+available_h = max(430, app.winfo_screenheight() - 90)
+app.minsize(min(available_w,minimum_w), min(available_h,minimum_h))
+app.geometry(f'{min(available_w,max(minimum_w,unit*87))}x{min(available_h,max(minimum_h,unit*56))}')
 app.protocol('WM_DELETE_WINDOW',finish)
 if args.port:
     connect()

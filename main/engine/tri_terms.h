@@ -1,5 +1,6 @@
 #pragma once
 #include "flow_text.h"
+#include "tri_voice.h"
 
 // Apply pronunciation overrides before choosing prosodic boundaries.
 // The caller owns the tags and the UTF-8 validator. Raw transport counts never
@@ -46,6 +47,17 @@ class TriTerms {
     int normalized(){
         const int c=at(0);
         if(c<0)return c;
+        // Canonicalize a complete alias in this reader's own byte buffer.
+        // at() can span UART reads and compact raw[]. consumed() still
+        // counts all eight original bytes. No writes to the caller's text.
+        if(c==0xe3 && at(1)==0x80 && at(2)==0x90 && at(3)=='0' &&
+           at(CH8_CN_TAG_BYTES-1)>=0){
+            if(unsigned id=ch8_cn_role(raw+rd,end-rd)){
+                rd+=CH8_CN_TAG_BYTES-3;
+                raw[rd]='0';raw[rd+1]=char('0'+id);raw[rd+2]=']';
+                return '[';
+            }
+        }
         // Only fullwidth ASCII letters, digits, '#', '+' and '.' participate
         // in the vocabulary match. The text engine handles other punctuation.
         if(c==0xef){
@@ -59,13 +71,23 @@ class TriTerms {
                     // from "[０1]" or "[0１]". Leave such digits to the later
                     // text decoder. The 23-byte match limit leaves enough
                     // ring history for the two preceding bytes even at wrap.
-                    if(digit(a)){
-                        const unsigned k=pos+have;
-                        const int tail=key[(k-1)&mask];
-                        if(tail=='['||(tail=='0'&&key[(k-2)&mask]=='[')){
-                            ++rd;
-                            return c;
-                        }
+                    // ... or a parameter such as [s５] or [ｒ]. Keep
+                    // the original UTF-8 scalar when the first letter or
+                    // either numeric position could complete an ASCII tag.
+                    const unsigned k=pos+have;
+                    const int tail=key[(k-1)&mask];
+                    bool bracket_letter=false;
+                    if(tail=='[' && a>='a' && a<='z'){
+                        const int after=at(3);
+                        bracket_letter=after<0 || digit(after) || after==']' ||
+                                       after=='-' || after=='+' || after=='.' ||
+                                       after==' ' || after=='\t';
+                    }
+                    if(bracket_letter || (tail=='[' && digit(a)) ||
+                       ((digit(a)||a=='+'||a=='.') && name(tail) && key[(k-2)&mask]=='[') ||
+                       (digit(a) && digit(tail) && key[(k-3)&mask]=='[')){
+                        ++rd;
+                        return c;
                     }
                     if(name(a)||a=='#'||a=='+'||a=='.'){rd+=3;return a;}
                 }
@@ -127,7 +149,8 @@ public:
             const int c=peek(0);
             if(c<0)break;
             if(!name(prev)&&expand(c))continue;
-            dst[n++]=char(clean(c));
+            // Keep bracketed names like [s_flag] distinct from [s 3].
+            dst[n++]=char(c=='_' && key[(pos-2)&mask]=='[' ? c : clean(c));
             advance(1);
         }
         return error?CH8_READ_ERROR:int(n);

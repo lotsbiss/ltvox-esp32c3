@@ -21,6 +21,12 @@ typedef struct {
 void audio_init(void);
 esp_err_t audio_play(const int16_t *pcm, uint32_t count);
 
+// PDM can reclaim a ring slot as soon as its PCM has been copied to DMA.
+// audio_stream_queued() still counts unplayed samples, including DMA.
+#if LTVOX_PDM
+enum { PDM_DMA_SAMPLES = 300 };
+#endif
+
 // One producer task, single-core ESP32-C3. All sizes are sample counts.
 // The caller owns the internal DRAM ring from begin() through end()/abort().
 // A stream must fit within UINT32_MAX samples. The ISR never alters PCM.

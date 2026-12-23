@@ -4,7 +4,7 @@
 ch8_acoustic:
 .incbin "u16/acoustic.shared"
 ch8_acoustic_end:
-.if (ch8_acoustic_end - ch8_acoustic) != 867820
+.if (ch8_acoustic_end - ch8_acoustic) != 441484
 .error "Unexpected shared U16 acoustic size"
 .endif
 .balign 64
@@ -27,6 +27,6 @@ ch8_speaker02:
 .incbin "u16/02.spk"
 ch8_speaker03:
 .incbin "u16/03.spk"
-.if (ch8_speaker02 - ch8_speaker01) != 12784 || (ch8_speaker03 - ch8_speaker02) != 12784 || (. - ch8_speaker03) != 12784
+.if (ch8_speaker02 - ch8_speaker01) != 10864 || (ch8_speaker03 - ch8_speaker02) != 10864 || (. - ch8_speaker03) != 10864
 .error "Unexpected speaker table size"
 .endif

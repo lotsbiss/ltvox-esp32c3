@@ -12,7 +12,7 @@ void wide_relative(int tm,int& phone,int nw,int origin,Wide& s){
     ch8_preload(p.w,p.n*imin(PANEL,p.o));
     const int first=phone;
     auto* hidden=s.start_hidden();
-    auto* item=s.slots+4;
+    auto* item=s.dec.slots+4;
     int ids[Wide::W];
     for(int i=0;i<count;++i){
         const int k=tm+i;
@@ -42,37 +42,38 @@ void wide_relative(int tm,int& phone,int nw,int origin,Wide& s){
                 const auto st=aw.seq[ids[i]].state.view();
                 if(ids[i]!=prev || !(tm+i))dotpanel(cached,st.x,w,m.width,width);
                 prev=ids[i];
-                batch_finish24<2>(s.y[i]+j,width,p.bias+j,p.scale+j,cached,z[a],nullptr,
+                batch_finish24<2>(s.row(i)+j,width,p.bias+j,p.scale+j,cached,z[a],nullptr,
                                   st.scale,hidden[i].scale,0);
             }
         }
     }
-    for(int i=0;i<count;++i)item[i].pack(s.y[i],144);
+    for(int i=0;i<count;++i)item[i].pack(s.row(i),144);
 }
 
 void wide_step(int tm,int& phone,int nw,int origin){
     ch8_service();
     auto& s=Wide::acquire();
+    s.start_decoder();
     const auto& m=*aw.net;
     const int n=aw.total;
     wide_relative(tm,phone,nw,origin,s);
-    auto* item=s.slots+4;
+    auto* item=s.dec.slots+4;
     int k=tm,off=0;
     for(int b=0;b<m.blocks;++b){
         const auto& block=m.dec[b];
         const int g=block.gap;
-        auto* skip=s.slots+(4-g);
+        auto* skip=s.dec.slots+(4-g);
         auto* norm=s.start_norm();
         for(int u=0;u<g;++u)skip[u]=tm?aw.skip[off+u]:aw.zero;
         for(int u=0;u<2*g;++u)norm[u]=tm?aw.norm[2*off+u]:aw.zero;
 #if defined(CH8_C3_NORM) && defined(CH8_C3_STAGED)
-        const bool fast=WidePost::prepare(block.norm,s.y[0]);
+        const bool fast=WidePost::prepare(block.norm,s.row(0));
 #endif
         for(int u=0;u<nw;++u){
             if(k+u>=0 && k+u<n){
 #if defined(CH8_C3_NORM) && defined(CH8_C3_STAGED)
                 if(fast && U(item[u].scale)<=ONE && !item[u].z)
-                    WidePost::norm(block.norm.beta,s.y[0],item[u],norm[2*g+u],s.y[1]);
+                    WidePost::norm(block.norm.beta,s.row(0),item[u],norm[2*g+u],s.row(1));
                 else
 #endif
                     aw.normalize(block.norm,item[u],norm[2*g+u]);
@@ -90,10 +91,10 @@ void wide_step(int tm,int& phone,int nw,int origin){
             s.residual(block,hi-lo,lo);
             for(int u=hi-1;u>=lo;--u){
 #if defined(CH8_C3_NORM) && defined(CH8_C3_STAGED)
-                WidePost::add(item[u],s.y[u-lo],144,skip[u].view());
+                WidePost::add(item[u],s.row(u-lo),144,skip[u].view());
 #else
-                batch_add24(s.y[u-lo],skip[u].view(),144);
-                item[u].pack(s.y[u-lo],144);
+                batch_add24(s.row(u-lo),skip[u].view(),144);
+                item[u].pack(s.row(u-lo),144);
 #endif
             }
         }
@@ -105,17 +106,17 @@ void wide_step(int tm,int& phone,int nw,int origin){
     if(lo<hi){
         auto* norm=s.start_norm();
 #if defined(CH8_C3_NORM) && defined(CH8_C3_STAGED)
-        const bool fast=WidePost::prepare(m.decnorm,s.y[0]);
+        const bool fast=WidePost::prepare(m.decnorm,s.row(0));
 #endif
         for(int u=lo;u<hi;++u){
 #if defined(CH8_C3_NORM) && defined(CH8_C3_STAGED)
             if(fast && U(item[u].scale)<=ONE && !item[u].z)
-                WidePost::norm(m.decnorm.beta,s.y[0],item[u],norm[u-lo],s.y[1]);
+                WidePost::norm(m.decnorm.beta,s.row(0),item[u],norm[u-lo],s.row(1));
             else
 #endif
                 aw.normalize(m.decnorm,item[u],norm[u-lo]);
             s.inputs[0][u-lo]=norm[u-lo].view();
         }
-        s.affine<1>(m.head,hi-lo);
+        s.lower(m.head,hi-lo);
     }
 }

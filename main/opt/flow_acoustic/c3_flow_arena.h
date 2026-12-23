@@ -10,19 +10,22 @@
 
 // Single producer. The PCM ring is separate. After the token bank, the
 // transient region holds either Wide + AcousticTemp, or the two vocoder
-// workspaces. Persistent lookahead and Stream are beyond both layouts.
+// workspaces. The input queue can be reused after its lookahead has moved
+// to the acoustic panel. Stream and the PCM ring never overlap the queue.
 enum {
     C3_HOP = 200,
     C3_BANK_BYTES = 168*256,
     C3_WORK_OFFSET = 3*144*32,
-    C3_VOC_OFFSET = 56720,  // RV32 VocScratch::Wide rounded to 16 bytes
+    C3_VOC_OFFSET = 63312,  // RV32 VocScratch::Wide rounded to 16 bytes
 #ifdef CH8_FLOW_REUSE
-    C3_FLOW_SCRATCH = C3_VOC_OFFSET + 20960,
+    // The 34-frame bank is live only through the end of vocoder encoding.
+    // Spectrum projection and rendering may consume the whole trailing bank.
+    C3_FLOW_SCRATCH = 66912,
 #else
     C3_FLOW_SCRATCH = 100832 + 1616,
 #endif
     C3_WIDE_BYTES = C3_FLOW_SCRATCH + 2656,
-    C3_WORK_BYTES = C3_BANK_BYTES + C3_WIDE_BYTES + 17232
+    C3_WORK_BYTES = C3_BANK_BYTES + C3_WIDE_BYTES + 12560
 };
 #ifdef __cplusplus
 extern "C" {

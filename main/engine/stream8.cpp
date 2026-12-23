@@ -3,6 +3,7 @@
 #define __builtin_expect(x,y) (x)
 #endif
 #include "stream8.h"
+#include "lt_control.h"
 #include "tri_voice.h"
 #include "core/chotu8.h"
 #include "text8.h"
@@ -34,7 +35,7 @@ struct VoiceTable {
     const char* magic;
 };
 constexpr VoiceTable voices[]={
-    {ch8_speaker01,"LV16S201"}, {ch8_speaker02,"LV16S202"}, {ch8_speaker03,"LV16S203"}
+    {ch8_speaker01,"LV16S601"}, {ch8_speaker02,"LV16S602"}, {ch8_speaker03,"LV16S603"}
 };
 const VoiceTable* selected=&voices[0];
 } // namespace
@@ -78,7 +79,7 @@ namespace {
 constexpr size_t BANK=sizeof(Encoded)*PHONES;
 #ifdef CH8_C3_FLOW
 constexpr size_t PREFIX=BANK+C3_WIDE_BYTES;
-constexpr size_t VOC_BASE=BANK+C3_FLOW_SCRATCH-sizeof(VocScratch);
+constexpr size_t VOC_BASE=BANK+C3_VOC_OFFSET;
 static_assert(VOC_BASE%alignof(VocScratch)==0);
 static_assert(BANK+C3_FLOW_SCRATCH-sizeof(AcousticTemp)>=CH8_PLAN_MAX);
 #else
@@ -128,6 +129,7 @@ struct Stream {
         static void* operator new(size_t,void* p)noexcept{return p;}
         template<size_t N> static void stage_table(I (&out)[N],const I*& src){
             const volatile I* from=src;
+            #pragma GCC unroll 8
             for(size_t i=0;i<N;++i)out[i]=from[i];
             src=out;
         }
@@ -146,7 +148,10 @@ struct Stream {
     VocModel v;
     VocState vs;
     uint8_t* shared;
-    Frame short_tail[16],ring[FRAME_RING],join[2];
+    Frame short_tail[16],join[2];
+#ifndef CH8_C3_FLOW
+    Frame ring[FRAME_RING];
+#endif
     Ch8PcmSink write;
     void* user;
     int accepted,pending;
@@ -156,7 +161,12 @@ struct Stream {
     #include "decoder_ring.inc"
     static void* operator new(size_t,void* p)noexcept{return p;}
     void acoustic_phase(){
+#ifdef CH8_C3_FLOW
+        // The encoder needs its temporary object below the still-live queue.
+        aw.work=new(ch8_wide_buf+C3_FLOW_SCRATCH-sizeof(AcousticTemp)) AcousticTemp;
+#else
         aw.work=new(shared+sizeof(VocScratch)-sizeof(AcousticTemp)) AcousticTemp;
+#endif
     }
 #ifndef CH8_C3_STAGED
     bool tick(bool drain=false){
@@ -180,7 +190,9 @@ struct Stream {
 #ifdef CH8_COUNT
         ch8_count_frame(&f);
 #endif
+#ifndef CH8_C3_FLOW
         ring[accepted%FRAME_RING]=f;
+#endif
         ++accepted;
 #ifdef CH8_C3_FLOW
         return flow_feed(f);
@@ -194,7 +206,13 @@ struct Stream {
     }
     bool output(const Frame& f){
         if(pending>0 && accepted){
+#ifdef CH8_C3_FLOW
+            // A nonfinal flow_emit always retains the last accepted
+            // input as lookahead, including at a language boundary.
+            join[0]=stage.bank->f[stage.count];
+#else
             join[0]=ring[(accepted-1)%FRAME_RING];
+#endif
             for(int j=0;j<pending;++j){
                 I u=ratio(j+1,pending+1);
                 for(int k=0;k<39;++k){
@@ -242,6 +260,9 @@ struct Stream {
         acoustic_phase();
         const bool staged=own && bytes>BANK;
 #if CH8_TRI_LIVE
+        // Raw P8 calls keep their encoded style. For text plans, a live
+        // control received during an earlier span may supersede that style.
+        control_profile.text=live.text!=nullptr;
         live_staged=staged;
         live_style=style;
         live_storage=storage;
@@ -280,11 +301,29 @@ struct Stream {
 #endif
             if(!aw.select(a,style,part.lang,n,storage+sizeof(Encoded)*part.offset))return -2;
             if(!staged && !aw.project(r.take<Phone>(n),own))return -2;
-            if(!aw.prepare())return -2;
 #ifdef CH8_C3_FLOW
-            ch8_flow_stage(7,aw.total);
+            const bool startup=!i && !stage.primed;
+            if(!(startup ? aw.prepare_startup() : aw.prepare()))return -2;
+            if(startup)stage.startup_size(aw.total);
+            if(!aw.startup_split())ch8_flow_stage(7,aw.total);
+#else
+            if(!aw.prepare())return -2;
 #endif
             pending=i?imax(0,nearest(part.pause*aw.cfg->pause)-4):0;
+            // Scale only the flexible part of a short mixed-language
+            // pause. Subtracting four after scaling made p0 and p1 tie.
+            // Read the clock that produced cfg, even if input has changed.
+            const int level=(control_profile.applied_clock>>5)&15;
+            if(i && part.pause && control_profile.text && level<5){
+                const I scale=ControlProfile::pause_scale(level);
+                const int base=imax(0,nearest(part.pause*divq(aw.cfg->pause,scale))-4);
+                const int raw=nearest(base*divq(scale-0.10_q,0.90_q));
+                pending=base>=5?clip(raw,level,base-5+level):raw;
+            }
+            if(pending && control_profile.text){
+                const int cap=part.pause<=9?36:part.pause<=15?60:92;
+                pending=imin(pending,cap);
+            }
             // Borrow the unused tail only if neither encoded tokens nor
             // unread source records can touch it. External P8 is read-only.
             constexpr size_t edge=BANK-sizeof(LongTail);

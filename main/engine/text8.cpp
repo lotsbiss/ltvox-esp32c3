@@ -56,15 +56,89 @@ struct Lex {
     const B *base,*phr,*lex,*custom,*eng,*last;
     bool load(const void* mem,size_t n){
         const B* p=(const B*)mem;
-        if(!p||n<64||memcmp(p,"CH8LEX01",8)||le32(p+8)!=n)return false;
+        if(!p||n<64||memcmp(p,"CH8LEX03",8)||le32(p+8)!=n)return false;
         I off[5];
         for(int i=0;i<5;++i){
             off[i]=le32(p+12+4*i);
             if(off[i]>=n||off[i]<64||(i&&off[i]<=off[i-1]))return false;
         }
-        if(off[1]-off[0]<41984||off[2]-off[1]<2628||off[3]-off[2]<332||off[4]-off[3]<332||n-off[4]<8)return false;
+        if(off[1]-off[0]<31626||off[2]-off[1]<191696||off[3]-off[2]<332||off[4]-off[3]<332||n-off[4]<12)return false;
         base=p+off[0];phr=p+off[1];lex=p+off[2];custom=p+off[3];eng=p+off[4];last=p+n;
-        return le32(eng)<=(n-off[4])/2;
+        const I blocks=le32(eng),tablen=le32(eng+4),slots=le32(eng+8);
+        if(!blocks||blocks>65535||tablen<1024||tablen>8192||(tablen&1)||slots>16384||(slots&7))return false;
+        return n-off[4]>=12+tablen+slots+5*blocks+3+2;
+    }
+    // CH8LEX03 is an offline-built, immutable part of the application image.
+    // Han base: 1380 codes and 20992 dense 11-bit palette indices.
+    U initial(C ch)const{
+        const I bit=I(ch-0x4e00)*11;
+        const B* p=base+2760+(bit>>3);
+        const I packed=I(le16(p))|(I(p[2])<<16);
+        return le16(base+2*((packed>>(bit&7))&2047));
+    }
+    static I u24(const B* p){return I(le16(p))|(I(p[2])<<16);}
+    static int override_id(const B*& p){
+        const int x=*p++;
+        return x<250?x:((x-250)<<8)+*p++;
+    }
+    // First character -> block of 16 heads. Skip by byte count, then
+    // scan sorted second-character deltas for this head only.
+    unsigned phrase(const C* s,int n,U* py)const{
+        if(n<2)return 0;
+        const int h=s[0]-0x4e00;
+        const B* index=phr+4214;
+        const B* data=index+3939;
+        const B* pos=index+3*(h>>4);
+        const B* p=data+u24(pos);
+        const B* stop=data+u24(pos+3);
+        while(p<stop){
+            const int item=le16(p);p+=2;
+            const int id=item&15;
+            if(id>(h&15))return 0;
+            int size=item>>4;
+            if(size==4095){size=le16(p);p+=2;}
+            if(id!=(h&15)){p+=size;continue;}
+            stop=p+size;
+            int second=0x4e00,best=0,count=0;
+            const B* sub=nullptr;
+            unsigned answer=0;
+            while(p<stop){
+                const int op=*p++;
+                int tag;
+                if(op<96){second+=op/6;tag=op%6;}
+                else if(op<246){
+                    const int k=*p++;
+                    second+=((op-96)<<5)|(k>>3);
+                    tag=k&7;
+                }else{
+                    second+=le16(p);p+=2;
+                    tag=op-246;
+                }
+                if(second>s[1])break;
+                const int fmt=tag==8?*p++:phr[4206+tag];
+                const int length=fmt&15,num=fmt>>4;
+                bool match=second==s[1]&&length<=n;
+                for(int j=2;j<length;++j){
+                    const int a=*p++;
+                    if(a>=174){
+                        const int cp=0x4e00+((a-174)<<8)+*p++;
+                        if(match&&s[j]!=cp)match=false;
+                    }else if(match&&s[j]!=le16(phr+2*a))match=false;
+                }
+                if(match){
+                    if(length<=5)answer|=1u<<length;
+                    if(length>best){best=length;count=num;sub=p;}
+                }
+                for(int j=0;j<num;++j)p+=*p<250?1:2;
+            }
+            if(!py)return answer;
+            for(int i=0;i<count;++i){
+                const B* edit=phr+348+3*override_id(sub);
+                py[edit[0]]=le16(edit+1);
+            }
+            return unsigned(best);
+        }
+        return 0;
     }
     unsigned lengths(const C* s,int n,const B* z,int bits)const{
         const B* data=z+4*(1+(20992>>bits));
@@ -81,11 +155,11 @@ struct Lex {
         }
         return answer;
     }
-    void boundaries(const C* s,int n,B* cue)const{
-        int score[COUNT+1];score[n]=0;
+    void boundaries(const C* s,int n,B* cue,int* score)const{
+        score[n]=0;
         for(int i=n-1;i>=0;--i){
             int best=score[i+1]+(in(s[i],cue_function)?6:0),jump=1;
-            unsigned a=lengths(s+i,n-i,lex,8),b=lengths(s+i,n-i,phr,5);
+            unsigned a=lengths(s+i,n-i,lex,8),b=phrase(s+i,n-i,nullptr);
             for(int j=2;j<=small(5,n-i);j++){
                 int val;
                 if((a&(1u<<j))||oneof(s+i,j,cue_common))val=j==2?125:j==3?245:325;
@@ -161,9 +235,11 @@ struct Front {
     Lex dict;Builder b;
     C src[MAXC+2],norm[COUNT+2],zhbuf[COUNT+2];
     union {
-        struct {U py[COUNT];B covered[COUNT];} z;
+        // Chinese segmentation and English tokenization never overlap.
+        struct {U py[COUNT];B covered[COUNT];int score[COUNT+1];} z;
         Token words[EN_MAX];
     };
+    static_assert(sizeof(z)<=sizeof(words),"Chinese workspace must fit the existing token buffer");
     int nw,nout;
     static void* operator new(size_t,void* p)noexcept{return p;}
     int decode(const char*,size_t);
@@ -186,6 +262,10 @@ struct Front {
 #include "normalize.inc"
 #include "assistant.inc"
 }
+#ifdef CH8_C3_FLOW
+#include "c3_flow_arena.h"
+static_assert(sizeof(Front)<=C3_WORK_OFFSET,"Live voice switching needs one Front in the idle panel");
+#endif
 size_t ch8_text_bytes(void){return sizeof(Front);}
 int ch8_text_plan(const void* lex,size_t lex_size,const char* text,size_t text_size,int style,
                   void* scratch,size_t scratch_size,void* output,size_t capacity,Ch8TextStat* stat){

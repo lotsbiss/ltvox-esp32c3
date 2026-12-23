@@ -1,24 +1,103 @@
 // Streaming frontend. All inference state belongs to the single main task.
 // The consumer sees only completed PCM16 through audio_stream_push().
 #include "flow_text.h"
+#include "engine/lt_control.h"
 #include <stdlib.h>
 
-enum { LINE_BYTES=4096, RING_SAMPLES=41600, BLOCK=3200, PULL_MAX=96,
+enum { LINE_BYTES=4096, BLOCK=3200, PULL_MAX=96,
        START_SCAN=8*PULL_MAX };
+#if LTVOX_PDM
+enum { MAX_LEAD_MS=1600, RING_SAMPLES=SAMPLE_HZ*MAX_LEAD_MS/1000 };
+_Static_assert(RING_SAMPLES%C3_HOP==0 && RING_SAMPLES>=(int)BLOCK,
+               "PDM ring must fit complete synthesis hops and /tone");
+#else
+enum { MAX_LEAD_MS=2400, RING_SAMPLES=41600 };
 _Static_assert(RING_SAMPLES % BLOCK == 0, "capture ranges must not straddle ring end");
+#endif
 static int16_t *ring;
 static char line[LINE_BYTES+1];
 static uint32_t lead_override;
 static struct {
     int64_t start,first,voc_start,voc_us;
     uint32_t count,crc,lead;
-    bool play,armed,short_line,dense;
+    bool play,armed,short_line,dense,final_plan;
+    uint8_t turn_lead,fast_steps;
+    bool short_follow;
     unsigned spans,parts,phones;
     uint32_t horizon;
     esp_err_t result;
 } job;
 
 #include "tri_queue.inc"
+
+// A fully available modest Mandarin turn can replenish the audio ring
+// before a later expensive encoder. Check both turns, never request more
+// data or count numbers and abbreviations as short Mandarin syllables.
+static bool short_follow(const char *text,unsigned length)
+{
+    if(!length || length>=START_SCAN)return false;
+    unsigned turns=0,han=0;
+    for(unsigned i=0;i<length;){
+        unsigned width=voice_width(text+i,length-i);
+        if(width){
+            if(++turns==3)break;
+            han=0;
+            i+=width;
+            continue;
+        }
+        if(!han && (width=control_width(text+i,length-i))!=0){
+            i+=width;
+            continue;
+        }
+        const unsigned char c=(unsigned char)*(text+i);
+        if(c==' ' || c=='\t'){++i;continue;}
+        if(!turns || length-i<3)return false;
+        if(c>=0xe4 && c<=0xe9){
+            if(++han>24)return false;
+        }else{
+            const unsigned char b=(unsigned char)text[i+1],z=(unsigned char)text[i+2];
+            if(!(c==0xe3 && b==0x80 && (z==0x81 || z==0x82)) &&
+               !(c==0xef && b==0xbc && (z==0x8c || z==0x81 || z==0x9f)))return false;
+        }
+        i+=3;
+    }
+    return turns>=2 && han>=12;
+}
+
+// A complete script of short, explicitly tagged turns is different
+// from a short greeting with an unknown continuation. Never pull another
+// packet to make this decision. Match the 600/900 ms append budgets.
+static uint8_t turn_reserve(const char *text,unsigned length)
+{
+    if(!length || length>=START_SCAN)return 0;
+    for(unsigned width;(width=control_width(text,length))!=0;){
+        length-=width;
+        text+=width;
+    }
+    if(!voice_width(text,length))return 0;
+    unsigned turns=0,letters=0,bytes=0;
+    uint8_t lead=48;
+    for(unsigned i=0;i<length;++i){
+        const unsigned width=voice_width(text+i,length-i);
+        if(width){
+            ++turns;
+            i+=width-1;
+            letters=bytes=0;
+            continue;
+        }
+        unsigned control=control_width(text+i,length-i);
+        if(control){
+            i+=control-1;
+            continue;
+        }
+        const unsigned char c=(unsigned char)text[i];
+        if(c>='0' && c<='9')return 0;
+        letters+=ascii_letter(c);
+        if(++bytes>36 || letters>(turns==1?12u:8u))return 0;
+        if(bytes>24 || letters>4)lead=72;
+    }
+    return turns>1 ? lead : 0;
+}
 
 static void arm_when_ready(bool encoded, int rendering);
 
@@ -28,7 +107,12 @@ void __attribute__((noinline)) ch8_flow_stage(int kind, int n)
     if(kind==0) job.voc_start=esp_timer_get_time();
     if(kind==1) job.voc_us+=esp_timer_get_time()-job.voc_start;
     if(!job.armed && job.play && !lead_override){
-        if(kind==8)job.phones=n;
+        if(kind==8){
+            job.phones=(unsigned)n&511u;
+            job.final_plan=(n&512)!=0;
+            // Captured by the frontend at the actual scheduling boundary.
+            job.fast_steps=(uint8_t)(((unsigned)n>>10)&15u);
+        }
         if(kind==2){
             job.parts=n;
             // A second language may hide 200+ phones behind a short
@@ -70,6 +154,10 @@ static void poll_source(void)
         q->scanned=true;
         if(job.play && !job.armed && spelling_budget(line,prefix)==JOIN_DENSE)
             job.dense=true;
+        else if(job.play && !job.armed)
+            job.turn_lead=turn_reserve(line,prefix);
+        if(job.play && !job.armed && !job.dense)
+            job.short_follow=short_follow(line,prefix);
     }
     if(!q->in_flight && !q->left){
         // Every byte requested by PULL has arrived. None of those bytes
@@ -114,11 +202,71 @@ static void arm_when_ready(bool encoded, int rendering)
 {
     if(job.result!=ESP_OK)return;
     uint32_t target;
-    if(job.dense)return;
+    if(job.dense){
+#if LTVOX_PDM
+        // Once a single long span has been encoded it can build up
+        // reserve while playing. Keep the higher fallback for a dense
+        // second language behind a greeting or a queued next line.
+        if(job.parts!=1 || job.horizon<320 || live.queued || live.pending ||
+           live.claimed || job.count<80*C3_HOP)return;
+#else
+        return;
+#endif
+    }
     if(source && (source->left || source->in_flight) &&
        (!source->scanned || source->avail<4*PULL_MAX))return;
-    if(live.queued)target=join_guard(live.queue[live.rd]);
+#if LTVOX_PDM
+    // The next plan can cost more than a second of encoder time.
+    // Enforce this floor before a queued acknowledgement can arm playback.
+    // horizon is already in physical 12.5 ms hops at the active rate.
+    // A faster greeting lasts fewer hops but its next encoder costs the
+    // same. Preserve a floor and move the trigger toward the last batch.
+    const unsigned greeting=job.fast_steps ? (job.phones<=77 ? 67u : 74u) : 80u;
+    const bool mixed_lead=job.spans==1 && job.parts==2 &&
+                          job.phones>=64 && job.phones<=82 &&
+                          job.horizon>=greeting;
+    const bool unknown_tail=!job.final_plan && !job.short_line && !job.dense;
+    uint32_t reserve=0;
+    if(unknown_tail && job.horizon<248 && !mixed_lead){
+        if(job.spans==1 && job.parts!=1)return;
+        if(job.fast_steps && job.short_follow && job.spans==1 &&
+           job.parts==1 && job.horizon>=192)reserve=20;
+        else if(job.turn_lead && job.spans>1 && job.phones<=48 &&
+           !live.queued && !live.pending && !live.claimed)
+            reserve=job.turn_lead;
+        else if(job.horizon>=236)reserve=24;
+        else if(job.horizon>=177)reserve=72;
+        else if(job.horizon>=150)reserve=96;
+        else if(job.horizon>=135)reserve=112;
+        else return;
+        if(job.count<reserve*C3_HOP)return;
+    }
+#endif
+    if(live.queued){
+        // Allow for a short acknowledgement ahead of a costly spelling.
+        // Revalidate the head separately at the actual join boundary.
+        target=JOIN_MIN;
+        for(unsigned i=0;i<live.queued;++i){
+            unsigned need=join_guard(live.queue[(live.rd+i)%LIVE_DEPTH]);
+            if(need>target)target=need;
+        }
+    }
     else if(live.pending || live.claimed)target=JOIN_GUARD;
+#if LTVOX_PDM
+    // One long span can refill while playing. Keep the original reserve
+    // for shorter final spans so another line can still join the stream.
+    else if(!job.dense && job.spans==1 && job.parts==1 && job.horizon>=248)
+        target=20u*C3_HOP;
+    else if(reserve)
+        target=reserve*C3_HOP;
+    // A small complete mixed-language plan cannot hide a long encoder.
+    // With more input pending, require a longer greeting and more reserve.
+    else if(!job.dense && job.final_plan && job.parts>=2 &&
+            job.phones<=55 && job.horizon>=68)
+        target=36u*C3_HOP;
+    else if(!job.dense && mixed_lead)
+        target=(job.horizon<=72 ? 52u : job.horizon<80 ? 48u : 42u)*C3_HOP;
+#endif
     else if(job.phones>=100)target=64*C3_HOP;
     else if(rendering && job.count>=16*C3_HOP &&
             job.count/C3_HOP+(unsigned)rendering+3>=job.horizon){
@@ -155,7 +303,7 @@ static int push_pcm(void *ctx, const int16_t *x, int n)
     job.count+=n;
     if(job.play && !job.armed){
         if(job.count>=job.lead)job.armed=true;
-        else if(!lead_override && job.count>=36*C3_HOP){
+        else if(!lead_override && job.count>=20*C3_HOP){
             arm_when_ready(false,0);
             if(job.result!=ESP_OK)return -1;
         }
@@ -181,9 +329,23 @@ static void speak_flow(const char *text,uint32_t length,bool play)
     memset(&job,0,sizeof(job));
     job.lead=lead_override ? lead_override : JOIN_DENSE;
     if(text){
-        const char *body=text+(length>=4 && text[0]=='[' && text[3]==']'?4:0);
-        job.short_line=length<=24 && !strpbrk(body,"\r\n[");
+        const char *body=text;
+        unsigned voiced=0;
+        for(unsigned left=length;left;){
+            unsigned width=voice_width(body,left);
+            voiced+=width;
+            if(!width)width=control_width(body,left);
+            if(!width)break;
+            body+=width;
+            left-=width;
+        }
+        job.short_line=length-(unsigned)(body-text)<=(voiced?20u:24u) &&
+                       !strpbrk(body,"\r\n[") && !strstr(body,"【");
         job.dense=spelling_budget(text,length<START_SCAN?length:START_SCAN)==JOIN_DENSE;
+        if(!job.dense){
+            job.turn_lead=turn_reserve(text,length);
+            job.short_follow=short_follow(text,length);
+        }
     }
 #if LTVOX_PDM
     if(play)audio_init();
@@ -245,7 +407,14 @@ static void speak_flow(const char *text,uint32_t length,bool play)
         text=line;
         length=strlen(line);
         job.short_line=false;
-        job.dense=join_guard(text)==JOIN_DENSE;
+        if(!job.armed){
+            // count is cumulative. Geometry and spelling are per line.
+            job.phones=job.parts=job.spans=job.horizon=0;
+            job.final_plan=false;
+            job.turn_lead=job.fast_steps=0;
+            job.short_follow=false;
+            job.dense=join_guard(text)==JOIN_DENSE;
+        }
     }
     live.rendering=false;
     if(rc || !job.count){
@@ -297,6 +466,8 @@ static void speak_flow(const char *text,uint32_t length,bool play)
 
 static void run_command(void)
 {
+    if(!strcmp(line,"/ctrl")){control_status();return;}
+    if(control_line(line))return;
     unsigned id=bare_voice(line);
     if(id){
         choose_voice(id);
@@ -342,10 +513,10 @@ static void run_command(void)
         unsigned long n=strtoul(line+6,&end,10);
         if(line[6]<'0' || line[6]>'9' || *end || n==0 || n>16777216UL){puts("REJECT size");return;}
         if(line[1]!='l')speak_flow(NULL,(uint32_t)n,line[1]=='r');
-        else if(n>=200 && n<=2400 && n%25==0){
+        else if(n>=200 && n<=MAX_LEAD_MS && n%25==0){
             lead_override=n*(SAMPLE_HZ/1000);
             printf("PREFILL %lu ms\n",n);
-        }else puts("REJECT lead range 200..2400 ms, step 25");
+        }else printf("REJECT lead range 200..%u ms, step 25\n",(unsigned)MAX_LEAD_MS);
     }else if(line[0]=='/')puts("REJECT unknown command");
     else speak_flow(line,strlen(line),true);
 }
@@ -373,7 +544,7 @@ void app_main(void)
 #endif
     for(;;){
         if(live.queued){dequeue_live();speak_flow(line,strlen(line),true);continue;}
-        puts("READY /demo /long /tone /bench /read N /test N /lead ms|auto /prefetch on|off [01][02][03] or UTF-8 (4096 bytes)");
+        puts("READY /demo /long /tone /bench /read N /test N /lead ms|auto /prefetch on|off [01][02][03] or UTF-8 (4096 bytes) /ctrl m=6");
         fflush(stdout);
         // Preserve the prefix of a command that straddled audio EOS.
         size_t count=live.rx.n;

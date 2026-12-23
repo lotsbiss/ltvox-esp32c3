@@ -171,9 +171,6 @@ struct WidePost {
 struct Wide {
     static constexpr int W=CH8_WIDE_FRAMES;
     static_assert(W>=12 && W%4==0,"four-row tiles and at least one convolution window");
-    // The first four slots hold the residual delay. Consume slots[4-g+i]
-    // in descending order before overwriting slots[4+i].
-    Row<144> slots[W+4];
     struct NormRows {
         Row<144> rows[W+8];
         static void* operator new(size_t,void* p)noexcept{return p;}
@@ -185,12 +182,55 @@ struct Wide {
     union { NormRows normalized; HiddenRows projected; };
     Row<144>* start_norm(){return (new(&normalized) NormRows)->rows;}
     Row<160>* start_hidden(){return (new(&projected) HiddenRows)->rows;}
-    I y[W][160];
+    // D64R1033 uses 144 output channels for the encoder and 64 for
+    // decoder up-projections. A three-tap projection needs W+g packed
+    // pairs for odd gaps (two parities), W/2+g for even gaps. Odd gaps
+    // are at most 3 in the encoder and 1 in the decoder.
+    template<int Channels,int Pairs> struct Projection {
+        I y[W*Channels];
+        P16Plan<160> plan[Pairs];
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    using EncodeUp=Projection<144,W+3>;
+    using DecodeUp=Projection<64,W+1>;
+    using Down=Projection<144,W/2>;
+    struct Sums {
+        I tmp[3][8*PANEL];
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    static constexpr int DW_ROWS=W/DW_R;
+    static_assert(W==40 && DW_ROWS%4==0);
+    struct SepUp {
+        I y[W*64];
+        P16Plan<160> plan[W/2];
+        Row<DW_CH> packed[DW_ROWS];
+        I tmp[DW_CH];
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    static_assert(sizeof(SepUp)<=sizeof(DecodeUp));
+    struct Decoder {
+        // Skip rows survive both decoder projections. The encoder needs
+        // no skips, and can borrow this space for its wider output.
+        union { SepUp up; Down down; };
+        Row<144> slots[W+4];
+        Sums sums;
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    static_assert(sizeof(Decoder)<=sizeof(EncodeUp),"decoder must fit in encoder scratch");
+    struct Slice {
+        I y[32*144];
+        P16Plan<160> plan[W/2+16+3];
+        Sums sums;
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    static_assert(sizeof(Slice)<=sizeof(EncodeUp));
+    union { EncodeUp encode; Decoder dec; Slice slice; };
     View inputs[3][W];
-    // One bank for each input-row parity. Even gaps need only one bank.
-    // For odd g the two outer banks are displaced by g pairs, followed by
-    // the middle bank. Layer gaps never exceed four rows.
-    P16Plan<160> plan[W+4];
+    I* row(int i){return dec.down.y+144*i;}
+    void start_decoder(){
+        new(&dec) Decoder;
+        new(&dec.down) Down;
+    }
     int gap;
 
     static void* operator new(size_t,void* p)noexcept{return p;}
@@ -206,6 +246,7 @@ struct Wide {
         if(small){
             const I xl=x&255,yl=y&255,zl=z&255;
             const I xh=x>>8,yh=y>>8,zh=z>>8;
+            #pragma GCC unroll 2
             for(int j=0;j<n;++j){
                 const I u=a[j],v=b[j],w=c[j];
                 const I lo=u*xl+v*yl+w*zl;
@@ -220,14 +261,15 @@ struct Wide {
 
     // 'count' valid rows followed, if needed, by copies of the last row
     // confined to the last four-row kernel. Never commit a padded result.
-    template<int Ways> __attribute__((noinline,section(".iram1.ch8_affine")))
-    void affine(const Affine& m,int count){
+    template<int Ways,bool Separated=false> __attribute__((noinline,section(".iram1.ch8_affine")))
+    void affine(const Affine& m,int count,I* y,P16Plan<160>* plan,Sums& sums){
+        const int stride=(Ways==3||Separated)?m.o:144;
         const int g=Ways==3?gap:0;
         const int k=m.n/Ways,tiles=(count+3)/4;
         ch8_preload(m.w,m.n*imin(PANEL,m.o));
         U maxrow=0;
         const int pairs=(count+1)/2;
-        const int offset[3]={0,(g&1)?W/2+g:g/2,g};
+        const int offset[3]={0,Separated?DW_ROWS/2:((g&1)?W/2+g:g/2),g};
         const int step=(g&1)?g:g/2;
         for(int a=Ways-1;a>=0;--a){
             for(int i=0;i<count;++i)maxrow|=U(inputs[a][i].scale);
@@ -244,6 +286,7 @@ struct Wide {
         for(int j=0;j<m.o;j+=PANEL){
             const int n=imin(PANEL,m.o-j);
             U maxw=0;
+            #pragma GCC unroll 4
             for(int i=0;i<n;++i)maxw|=U(m.scale[j+i]);
             const bool small=k<=160 && maxrow<65536u && maxw<(Ways==3?131072u:262144u);
             const B* w=m.w+j*m.n;
@@ -252,52 +295,148 @@ struct Wide {
             if(j+n<m.o)ch8_preload(m.w+(j+n)*m.n,m.n*imin(PANEL,m.o-j-n));
 #endif
             for(int q=0;q<tiles;q+=2){
-                I tmp[Ways][8*PANEL];
+                auto& tmp=sums.tmp;
                 const int rem=count-4*q;
                 for(int a=0;a<Ways;++a){
                     auto* pp=plan+offset[a]+2*q;
                     const auto* v=inputs[a]+4*q;
                     const auto* w0=w+a*k*n;
-                    if(n==32 && rem>=8 && (k==144||k==160) && try_oct(tmp[a],pp,w0,k))continue;
+                    if(n==32 && rem>=8 && (k==64||k==80||k==144||k==160) && try_oct(tmp[a],pp,w0,k))continue;
                     QuadPlan<160>::run_rows_view(pp,tmp[a],v,w0,k,n,rem);
                     if(rem>4)QuadPlan<160>::run_rows_view(pp+2,tmp[a]+4*PANEL,v+4,w0,k,n,rem-4);
                 }
                 for(int u=0;u<8 && u<rem;++u){
                     const int i=q*4+u,z=u*PANEL;
                     if constexpr(Ways==3)
-                        finish3(y[i]+j,n,m.bias+j,m.scale+j,tmp[0]+z,tmp[1]+z,tmp[2]+z,
+                        finish3(y+i*stride+j,n,m.bias+j,m.scale+j,tmp[0]+z,tmp[1]+z,tmp[2]+z,
                             inputs[0][i].scale,inputs[1][i].scale,inputs[2][i].scale,small);
-                    else if(small)
-                        finish_single<1>(y[i]+j,n,m.bias+j,m.scale+j,tmp[0]+z,inputs[0][i].scale);
+                    else if constexpr(Ways==2){
+                        // Both rank slices have identical input scale. Round
+                        // just once, after summing the two exact INT32 dots.
+                        const I xs=inputs[0][i].scale;
+                        for(int l=0;l<n;++l){
+                            I dot=tmp[0][z+l]+tmp[1][z+l];
+                            y[i*stride+j+l]=m.bias[j+l]+rescale(L(dot)*xs,m.scale[j+l]);
+                        }
+                    }else if(small)
+                        finish_single<1>(y+i*stride+j,n,m.bias+j,m.scale+j,tmp[0]+z,inputs[0][i].scale);
                     else
-                        batch_finish24<1>(y[i]+j,n,m.bias+j,m.scale+j,tmp[0]+z,nullptr,nullptr,
+                        batch_finish24<1>(y+i*stride+j,n,m.bias+j,m.scale+j,tmp[0]+z,nullptr,nullptr,
                             inputs[0][i].scale,0,0);
                 }
             }
         }
     }
-    void residual(const Residual& m,int count,int offset){
+    void lower(const Affine& m,int count){
+        affine<1>(m,count,dec.down.y,dec.down.plan,dec.sums);
+    }
+    // Keep the full-tile parity stride (20), plus 16 pairs and up to
+    // three delayed pairs. The unused output rows make room for
+    // the partial sums, leaving the active decoder's history untouched.
+    void partial_residual(const Residual& m,int count){
+        const int g=gap=m.gap;
+        if(count>32 || m.up.n!=384 || m.down.o!=128)__builtin_trap();
+        for(int a=0;a<3;++a)
+            for(int i=0;i<count;++i)inputs[a][i]=normalized.rows[i+a*g].view();
+        auto* p=new(&slice) Slice;
+        affine<3>(m.up,count,p->y,p->plan,p->sums);
+        auto* hidden=start_hidden();
+        for(int i=0;i<count;++i){
+            WidePost::hidden(hidden[i],p->y+144*i,144);
+            inputs[0][i]=hidden[i].view();
+        }
+        start_decoder();
+        lower(m.down,count);
+    }
+    // Depth filters are [time][rank][channel]. All ranks share one
+    // activation scale per row. Split only at the 144-input dot kernel.
+    static __attribute__((noinline)) void depth_row(const Row<144>& a,const Row<144>& b,
+              const Row<144>& c,const B* w,const I* scale,I* __restrict t,Row<DW_CH>& packed) {
+        const I sa=a.scale,sb=b.scale,sc=c.scale;
+        I hi=0,lo=0;
+        // Signed inputs and weights have magnitude <=127. Export checks
+        // Q26 weight scales fit 24 bits, allowing one mulh and rounding.
+        if(sa+sb+sc<=132000){
+            for(int h=0;h<DW_R;++h){
+                const int off=h*144;
+                const B* p=w+off;
+                #pragma GCC unroll 8
+                for(int j=0;j<144;++j){
+                    I v=(sa*a.x[j])*p[j]+(sb*b.x[j])*p[DW_CH+j]+(sc*c.x[j])*p[2*DW_CH+j];
+                    I prod;
+                    __asm__("mulhsu %0,%1,%2":"=r"(prod):"r"(v),"r"(U(scale[off+j])<<7));
+                    I z=(prod+1)>>1;
+                    t[off+j]=z;hi=imax(hi,z);lo=imin(lo,z);
+                }
+            }
+        }else{
+            for(int k=0;k<DW_CH;++k){
+                const int j=k%144;
+                L v=L(sa)*a.x[j]*w[k]+L(sb)*b.x[j]*w[DW_CH+k]+L(sc)*c.x[j]*w[2*DW_CH+k];
+                I z=rsh(v*scale[k],26);
+                t[k]=z;hi=imax(hi,z);lo=imin(lo,z);
+            }
+        }
+        packed.z=0;
+        WidePost::quant(t,DW_CH,packed.x,packed.scale,packed.sum,imax(hi,-lo));
+    }
+    void separated(const Residual& m,int count,int offset,SepUp& scratch){
+        const int g=m.gap;
+        const B* w=m.up.w-7*DW_CH;
+        const I* scale=reinterpret_cast<const I*>(w+3*DW_CH);
+        for(int start=0;start<count;start+=DW_ROWS){
+            const int n=imin(DW_ROWS,count-start);
+            for(int u=0;u<n;++u){
+                const auto* x=normalized.rows+offset+start+u;
+                auto& packed=scratch.packed[u];
+                depth_row(x[0],x[g],x[2*g],w,scale,scratch.tmp,packed);
+                for(int h=0;h<DW_R;++h)
+                    inputs[h][u]={packed.x+h*144,packed.scale,0,0};
+            }
+            affine<DW_R,true>(m.up,n,scratch.y+start*64,scratch.plan,dec.sums);
+        }
+    }
+
+    void residual(const Residual& m,int count,int offset,Sums* encoder=nullptr){
         const int g=m.gap;
         auto* norm=normalized.rows;
-        for(int i=0;i<count;++i){
+        if(encoder)for(int i=0;i<count;++i){
             inputs[0][i]=norm[offset+i].view();
             inputs[1][i]=norm[offset+i+g].view();
             inputs[2][i]=norm[offset+i+2*g].view();
         }
         gap=g;
-        affine<3>(m.up,count);
+        // The model loader fixes these dimensions. Guard this overlay
+        // against accidental reuse for a wider model or a new gap.
+        if(g<1 || (encoder ? (m.up.o!=144 || g>3)
+                           : (m.up.o!=64 || g>4 || g==3)) || m.down.o>144)
+            __builtin_trap();
+        I* y;
+        P16Plan<160>* plan;
+        if(encoder){
+            auto* p=new(&encode) EncodeUp;
+            y=p->y; plan=p->plan;
+            affine<3>(m.up,count,y,plan,*encoder);
+        }else{
+            auto* p=new(&dec.up) SepUp;
+            y=p->y;
+            separated(m,count,offset,*p);
+        }
         // The upper projection has consumed all normalized input rows.
         auto* hidden=start_hidden();
         for(int i=0;i<count;++i){
 #if defined(CH8_C3_NORM) && defined(CH8_C3_STAGED)
-            WidePost::hidden(hidden[i],y[i],m.up.o);
+            WidePost::hidden(hidden[i],y+i*m.up.o,m.up.o);
 #else
-            batch_silu24(y[i],m.up.o);
-            hidden[i].pack(y[i],m.up.o);
+            batch_silu24(y+i*m.up.o,m.up.o);
+            hidden[i].pack(y+i*m.up.o,m.up.o);
 #endif
             inputs[0][i]=hidden[i].view();
         }
-        affine<1>(m.down,count);
+        // Hidden rows are packed. Down now owns the same storage.
+        if(encoder)new(&dec) Decoder;
+        new(&dec.down) Down;
+        lower(m.down,count);
     }
 };
 #ifndef CH8_WIDE_BYTES

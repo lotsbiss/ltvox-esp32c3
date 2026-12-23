@@ -13,8 +13,10 @@ struct FlowHead {
 static_assert(sizeof(Wide)+sizeof(AcousticTemp)<=C3_FLOW_SCRATCH);
 static_assert(CH8_PLAN_MAX+PHONES*sizeof(Timeline)+sizeof(AcousticTemp)<=C3_FLOW_SCRATCH);
 static_assert(sizeof(VocScratch::Wide)<=C3_VOC_OFFSET);
-static_assert(C3_VOC_OFFSET%16==0 && C3_VOC_OFFSET+sizeof(VocScratch)<=C3_FLOW_SCRATCH);
-static_assert(C3_FLOW_SCRATCH-sizeof(VocScratch)>=C3_VOC_OFFSET);
+static_assert(C3_VOC_OFFSET%16==0 && C3_VOC_OFFSET<=C3_FLOW_SCRATCH);
+// Only the second workspace can extend into the now-consumed input queue.
+static_assert(C3_VOC_OFFSET+sizeof(VocScratch)<=C3_WIDE_BYTES);
+static_assert(C3_VOC_OFFSET+sizeof(VocScratch::SpectralPlan)<=C3_WIDE_BYTES);
 static_assert(alignof(Wide)<=8 && alignof(VocScratch::Wide)<=8);
 static_assert(C3_FLOW_SCRATCH+sizeof(FlowBank)<=C3_WIDE_BYTES);
 static_assert(C3_FLOW_SCRATCH%16==0 && C3_WORK_OFFSET%16==0);
@@ -24,6 +26,12 @@ struct Stage {
     FlowHead* head;
     int count;
     bool primed,boundary;
+    // Match the second vocoder batch to the first span. Avoid an extra
+    // tile on long spans and retain the short-line schedule elsewhere.
+    unsigned char initial;
+    void startup_size(int frames){
+        initial=(frames>=248 || (frames>=192 && lt_ctrl_current.s>15)) ? 20 : 16;
+    }
     int64_t started,vocoder;
 };
 static Stage stage;

@@ -13,11 +13,16 @@ template<int Max> struct QuadPlan {
     }
 };
 #endif
-template<int Ways,size_t OutN> static __attribute__((noinline))
-void affine4(const Affine& m,I (&dst)[4][OutN],const View* a,const View* b=nullptr,const View* c=nullptr){
-    const int k=m.n/Ways;
+template<int Ways> struct Affine4Scratch {
     QuadPlan<160> plans[Ways];
     I tmp[Ways][4*PANEL];
+};
+template<int Ways,size_t OutN> static __attribute__((noinline))
+void affine4(const Affine& m,I (&dst)[4][OutN],const View* a,
+             Affine4Scratch<Ways>& scratch,const View* b=nullptr,const View* c=nullptr){
+    const int k=m.n/Ways;
+    auto& plans=scratch.plans;
+    auto& tmp=scratch.tmp;
     plans[0].prep(a,k);
     if constexpr(Ways==3){plans[1].prep(b,k);plans[2].prep(c,k);}
     for(int j=0;j<m.o;j+=PANEL){
@@ -37,4 +42,12 @@ void affine4(const Affine& m,I (&dst)[4][OutN],const View* a,const View* b=nullp
                 batch_finish24<1>(dst[i]+j,n,m.bias+j,m.scale+j,tmp[0]+z,nullptr,nullptr,a[i].scale,0,0);
         }
     }
+}
+
+// Other configurations still have standalone four-row call sites.
+template<int Ways,size_t OutN> static inline
+void affine4(const Affine& m,I (&dst)[4][OutN],const View* a,
+             const View* b=nullptr,const View* c=nullptr){
+    Affine4Scratch<Ways> scratch;
+    affine4<Ways>(m,dst,a,scratch,b,c);
 }

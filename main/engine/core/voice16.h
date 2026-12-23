@@ -47,15 +47,32 @@ struct alignas(8) VocScratch {
     static void* operator new(size_t,void* p)noexcept{return p;}
     // Maximum four output frames. One frame ahead and one back.
 #ifdef CH8_VOC_WIDE
-    I hz[5],voiced[4],corr[4][384],env[4][514];
+    I hz[5],voiced[4];
+#ifndef CH8_C3_FLOW
+    I corr[4][384],env[4][514];
+#endif
 #else
     I hz[5],voiced[4],in[6][40];
     I hidden[4][96],buf[4][128],corr[4][384],env[4][514];
     Row<128> row[4];
 #endif
+#if defined(CH8_C3_FLOW) && defined(CH8_C3_RENDER)
+    // The inverse consumes all frequency bins before PCM conversion.
+    struct Bins {
+        I data[514];
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    struct Samples {
+        H data[HOP16];
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    union {Bins bins; Samples samples;};
+    Cplx fft[512];
+#else
     I wave[514];
     Cplx fft[512];
     H pcm[200];
+#endif
     static I pitch(const Frame& f){
         return expq(clip(mul(from10(f.v[0]),0.32925287_q)+4.95309067_q,3.85_q,6.2_q));
     }

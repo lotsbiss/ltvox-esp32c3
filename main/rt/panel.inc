@@ -18,12 +18,23 @@ const B* cache_panel(const B* source, int bytes) {
     panel_size=U(bytes);
     const U* in=reinterpret_cast<const U*>(source);
     U* out=reinterpret_cast<U*>(panel_data);
-    for (int i=0;i<bytes/4;i+=8) {
-        U a=in[i], b=in[i+1], c=in[i+2], d=in[i+3];
-        U e=in[i+4], f=in[i+5], g=in[i+6], h=in[i+7];
-        out[i]=a; out[i+1]=b; out[i+2]=c; out[i+3]=d;
-        out[i+4]=e; out[i+5]=f; out[i+6]=g; out[i+7]=h;
+    // Keep the same order of Flash reads. Copy four 32-byte lines
+    // per loop when the panel is full, then consume any short tail.
+    auto line=[](U* to,const U* from){
+        U a=from[0], b=from[1], c=from[2], d=from[3];
+        U e=from[4], f=from[5], g=from[6], h=from[7];
+        to[0]=a; to[1]=b; to[2]=c; to[3]=d;
+        to[4]=e; to[5]=f; to[6]=g; to[7]=h;
+        __asm__ volatile("" ::: "memory");
+    };
+    const U* stop=in+(bytes&~127)/4;
+    while(in!=stop){
+        line(out,in); line(out+8,in+8);
+        line(out+16,in+16); line(out+24,in+24);
+        out+=32; in+=32;
     }
+    stop+=(bytes&127)/4;
+    for(;in!=stop;in+=8,out+=8)line(out,in);
     return panel_data;
 }
 

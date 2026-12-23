@@ -56,36 +56,46 @@ struct English {
     I min_ng;
 };
 static_assert(sizeof(English)==17*4 && sizeof(Profile)==15*4,"unexpected settings layout");
-// LV16U002 stores each weight matrix and its scales only once. The bias
-// that immediately follows them in a flat U16 image can live in LV16S2.
+// D64R1033 stores each weight matrix and its scales only once. The bias
+// that immediately follows them in a flat U16 image can live in LV16S6.
 inline void speaker_linear(Affine& map,Reader& r,Reader& spk,int n,int o) {
     map.n=n;map.o=o;map.w=r.bytes(n*o);map.scale=r.ints(o);map.bias=spk.ints(o);
 }
+constexpr int DW_R=1,DW_CH=144*DW_R;
 struct Residual {
     Norm norm;Affine up,down;
     int gap;
     void load(Reader& r,Reader& spk,int dim,int width,int g,bool decoder){
         gap=g;norm.load(spk,dim);
-        if(decoder)speaker_linear(up,r,spk,dim*3,width);
+        if(decoder){
+            // 3 signed taps and one Q26 scale per depthwise output.
+            r.bytes(DW_CH*7);
+            speaker_linear(up,r,spk,DW_CH,width);
+        }
         else up.load(r,dim*3,width);
         down.load(r,width,dim);
     }
 };
+struct LanguageInput {
+    const I *prior,*phone_scale;
+    const B *phone;
+    Affine pos;
+};
 struct ModelPart {
     int width,blocks;
-    const I *mean,*sd,*prior,*phone_scale,*tone_scale;
+    const I *mean,*sd,*tone_scale;
     I vuv_gain;
-    const B *phone,*tone;
-    Affine pos,dur0,dur2,style0,style2,mix,proj,head;
+    const B *tone;
+    Affine dur0,dur2,style0,style2,mix,proj,head;
     Norm encnorm,decnorm;
     Residual enc[4],dec[5];
-    void load(Reader& r,Reader& spk) {
+    void load(Reader& r,Reader& spk,LanguageInput& zh) {
         constexpr int d=128,nt=80;
         width=d;blocks=5;
-        mean=r.ints(39);sd=r.ints(39);prior=r.ints(80);
-        phone=r.bytes(nt*d);phone_scale=r.ints(d);
+        mean=r.ints(39);sd=r.ints(39);zh.prior=r.ints(80);
+        zh.phone=r.bytes(nt*d);zh.phone_scale=r.ints(d);
         tone=r.bytes(6*d);tone_scale=r.ints(d);
-        speaker_linear(pos,r,spk,104,d);
+        speaker_linear(zh.pos,r,spk,104,d);
         constexpr I e[]={1,2,3,1},c[]={1,2,4,2,1};
         for(int j=0;j<4;++j)enc[j].load(r,spk,d,d+16,e[j],false);
         encnorm.load(spk,d);
@@ -93,7 +103,23 @@ struct ModelPart {
         speaker_linear(style0,r,spk,d,64);speaker_linear(style2,r,spk,64,3);
         mix.load(r,3,d);
         speaker_linear(proj,r,spk,d+24,144);
-        for(int j=0;j<blocks;++j)dec[j].load(r,spk,144,160,c[j],true);
+        constexpr int owner[]={0,0,0,3,3};
+        for(int j=0;j<blocks;++j){
+            if(owner[j]==j){
+                dec[j].load(r,spk,144,64,c[j],true);
+                continue;
+            }
+            // Reuse the existing Flash weight and scale pointers. Each call keeps
+            // its own temporal spacing, speaker parameters and output bias.
+            const Residual& from=dec[owner[j]];
+            auto& layer=dec[j];
+            layer.gap=c[j];
+            layer.norm.load(spk,144);
+            layer.up=from.up;
+            layer.up.bias=spk.ints(64);
+            layer.down=from.down;
+            layer.down.bias=r.ints(144);
+        }
         decnorm.load(spk,144);speaker_linear(head,r,spk,144,39);
         vuv_gain=r.integer();
     }
@@ -101,12 +127,13 @@ struct ModelPart {
 struct AcousticModel {
     const Profile *common,*styles;
     English en;
-    ModelPart zh,eng;
+    ModelPart shared;
+    LanguageInput zh,eng;
     bool bilingual;
     const Profile& profile(int i)const {return i?styles[i-1]:*common;}
     bool load(const void* data,size_t bytes,const uint8_t* speaker,const char* signature) {
-        if(bytes!=867820)return false;
-        Reader r(data,bytes,"LV16U002"),spk(speaker,12784,signature);
+        if(bytes!=441484)return false;
+        Reader r(data,bytes,"D64R1033"),spk(speaker,10864,signature);
         if(!r.ok || !spk.ok)return false;
         // The three per-voice styles are followed by the 15 calibrated
         // English controls. The shared file retains swing, min_ng and
@@ -117,10 +144,9 @@ struct AcousticModel {
         if(!r.ok || !spk.ok)return false;
         __builtin_memcpy(&en,controls,15*sizeof(I));
         en.swing=common_en[0];en.min_ng=common_en[1];
-        zh.load(r,spk);
+        shared.load(r,spk,zh);
         if(!r.ok || !spk.done())return false;
         bilingual=true;
-        eng=zh; // scalar metadata copied, all encoder/decoder layers point to the same Flash matrices
         eng.prior=r.ints(80);
         eng.phone=r.bytes(45*128);eng.phone_scale=r.ints(128);
         eng.pos.load(r,104,128);
@@ -132,6 +158,7 @@ struct AcousticModel {
         return en.rate>0;
     }
 };
+#include "../control_profile.inc"
 // Scheduling checks d before writing offsets. 256 * 128 is at most
 // 32768 frames, including an end position just past the last frame.
 // At most 254 vowels between the two boundary markers. Store the first
@@ -204,23 +231,58 @@ struct AcousticWork {
 #ifdef CH8_C3_WIDE
     // The bulk rows are in Wide. Keep only the sum of the layer gaps
     // and twice that many normalized rows across successive blocks.
-    Row<144> skip[10],norm[20],zero;
+    // During encoder convolution only six halo rows must survive
+    // a tile. Store them in skip, so the 20 decoder history rows can
+    // hold the three eight-row partial sums instead of the task stack.
+    struct NormHistory {
+        Row<144> rows[20];
+        Row<144>& operator[](int i){return rows[i];}
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    Row<144> skip[10];
+    union { NormHistory norm; Wide::Sums encoder_sums; };
+    static_assert(sizeof(Wide::Sums)<=sizeof(NormHistory));
+    Row<144> zero;
 #else
     Row<144> skip[30],item[4],norm[41],zero;
 #endif
+#if defined(CH8_C3_FLOW) && defined(CH8_C3_WIDE)
+    // Projection and final encoder heads use the idle end of Wide.
+    // The live switch has a regenerated plan plus saved timelines at
+    // its beginning, and AcousticTemp remains live at its far end.
+    struct ProjectionTile {
+        Affine4Scratch<1> affine;
+        I quad[4][128];
+        Row<104> qtemp[4];
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    struct HeadTile {
+        Affine4Scratch<1> affine;
+        I quad[4][64],basis[4][128];
+        static void* operator new(size_t,void* p)noexcept{return p;}
+    };
+    template<class T> static T& tile(){
+        constexpr size_t off=C3_FLOW_SCRATCH-sizeof(AcousticTemp)-sizeof(T);
+        static_assert(sizeof(T)+sizeof(AcousticTemp)<=C3_FLOW_SCRATCH);
+        static_assert(off>=CH8_PLAN_MAX+PHONES*sizeof(Timeline));
+        static_assert(off%alignof(T)==0 && alignof(T)<=8);
+        return *new(ch8_wide_buf+off) T;
+    }
+#else
     #include "residual4.inc"
+#endif
 #else
     Row<144> skip[20],item[2],norm[31],zero;
 #endif
     AcousticTemp* work;
     TokenTable seq;
-    I ids[16];
+    uint8_t ids[16]; // PHONES <= 256
     // Only channels 0..37 and the auxiliary scalar are needed across
     // frames. No latent expansion is required for 16 kHz.
     I v[16][39],cached[144];
     I stress[32],gain[32];
     int count,total;
-    const AcousticModel* model;
+    const LanguageInput* language;
     const ModelPart* net;
     const Profile* cfg;
     const English* english;
@@ -332,6 +394,11 @@ struct AcousticWork {
         const int d=m.width;
         View x[4];
         PhoneFeatures feature[4];
+#if defined(CH8_C3_FLOW) && defined(CH8_C3_WIDE)
+        auto& scratch=tile<ProjectionTile>();
+        auto& quad=scratch.quad;
+        auto& qtemp=scratch.qtemp;
+#endif
         // The output bank can overlap the UTF-8 plan. Consume all four
         // source records before replacing the first record in the group.
         for(int u=0;u<4;++u){
@@ -345,34 +412,52 @@ struct AcousticWork {
             qtemp[u].pack(work->vec,104);
             x[u]=qtemp[u].view();
         }
-        affine4<1>(m.pos,quad,x);
+#if defined(CH8_C3_FLOW) && defined(CH8_C3_WIDE)
+        affine4<1>(language->pos,quad,x,scratch.affine);
+#else
+        affine4<1>(language->pos,quad,x);
+#endif
         for(int u=0;u<4;++u){
             const auto& a=feature[u];
             for(int k=0;k<d;++k){
-                L val=L(m.phone[d*a.id+k])*m.phone_scale[k]+L(m.tone[d*a.tone+k])*m.tone_scale[k];
+                L val=L(language->phone[d*a.id+k])*language->phone_scale[k]+L(m.tone[d*a.tone+k])*m.tone_scale[k];
                 quad[u][k]+=rsh(val,WB-Q);
             }
             seq.start(i+u,a).state.pack(quad[u],d);
         }
         return true;
     }
-    __attribute__((noinline)) void encode4(int i){
+    __attribute__((noinline)) void encode4(int i,Row<144>* rows){
         const auto& m=*net;
         const int d=m.width;
         View x[4];
+#if defined(CH8_C3_FLOW) && defined(CH8_C3_WIDE)
+        auto& scratch=tile<HeadTile>();
+        auto& quad=scratch.quad;
+        auto& basis=scratch.basis;
+#else
         I basis[4][128];
+#endif
         for(int u=0;u<4;++u){
-            normalize(m.encnorm,seq[i+u].state,norm[u]);
+            normalize(m.encnorm,seq[i+u].state,rows[u]);
             for(int k=0;k<d;++k)basis[u][k]=work->vec[k];
-            x[u]=norm[u].view();
+            x[u]=rows[u].view();
         }
+#if defined(CH8_C3_FLOW) && defined(CH8_C3_WIDE)
+        affine4<1>(m.dur0,quad,x,scratch.affine);
+#else
         affine4<1>(m.dur0,quad,x);
+#endif
         for(int u=0;u<4;++u){
             silu24(quad[u],m.dur0.o);
             work->temp.pack(quad[u],m.dur0.o);
             m.dur2.apply(&seq[i+u].time.ld,work->temp.view());
         }
+#if defined(CH8_C3_FLOW) && defined(CH8_C3_WIDE)
+        affine4<1>(m.style0,quad,x,scratch.affine);
+#else
         affine4<1>(m.style0,quad,x);
+#endif
         for(int u=0;u<4;++u){
             silu24(quad[u],m.style0.o);
             work->temp.pack(quad[u],m.style0.o);
@@ -402,9 +487,9 @@ struct AcousticWork {
             features.read(p,en,own);
             for(int k=0;k<104;++k)work->vec[k]=p[k];
             work->temp.pack(work->vec,104);
-            m.pos.apply(work->vec,work->temp.view());
+            language->pos.apply(work->vec,work->temp.view());
             for(int k=0;k<d;++k){
-                L val=L(m.phone[d*p.id+k])*m.phone_scale[k]+L(m.tone[d*p.tone+k])*m.tone_scale[k];
+                L val=L(language->phone[d*p.id+k])*language->phone_scale[k]+L(m.tone[d*p.tone+k])*m.tone_scale[k];
                 work->vec[k]+=rsh(val,WB-Q);
             }
             seq.start(i,features).state.pack(work->vec,d);
@@ -418,7 +503,7 @@ struct AcousticWork {
         for(const auto& b:m.enc)encoder_layer(b);
         int i=0;
 #ifdef CH8_C3_TILES
-        for(;i+4<=count;i+=4)encode4(i);
+        for(;i+4<=count;i+=4)encode4(i,norm.rows);
 #endif
         for(;i<count;++i){
             auto& token=seq[i];
@@ -430,15 +515,15 @@ struct AcousticWork {
             token.state.pack(work->vec,d);
         }
     }
-    void mandarin_clock() {
+    void mandarin_clock(int first=0) {
         const auto& c=*cfg;
         I weight=0.28_q+mul(0.31_q,imin(ONE,c.swing));
         I gap_rate=divq(c.pause,powq(c.speed,0.35_q));
         I prev=0;
-        for(int i=0;i<count;++i) {
+        for(int i=first;i<count;++i) {
             const auto& p=seq[i];I id=p.id;
             I ld=seq[i].time.ld;
-            I rawdur=expq(clip(ld,-0.85_q,0.85_q)+net->prior[id]);
+            I rawdur=expq(clip(ld,-0.85_q,0.85_q)+language->prior[id]);
             if(id>=4){
                 I swing=mul(0.23_q,clip(ld,-0.65_q,0.55_q))
                     -mul(0.064_q,expq(-mul(p[79],3.2_q)))-mul(0.024_q,expq(-mul(p[80],3.5_q)));
@@ -458,7 +543,9 @@ struct AcousticWork {
             if(id==2)d=12;
             if(id==3) {
                 I ref=p[89]?13_q:(p[85]||p[86]||p[87])?31_q:21_q;
-                d=clip(nearest(mul(gap_rate,mul(weight,clip(rawdur,4_q,39_q))+mul(ONE-weight,ref))),4,52);
+                const int cap=control_profile.text && c.pause>1.05_q
+                    ? (p[89]?44:(p[85]||p[86]||p[87])?96:64) : 52;
+                d=clip(nearest(mul(gap_rate,mul(weight,clip(rawdur,4_q,39_q))+mul(ONE-weight,ref))),4,cap);
             }
             if(i==1 || (i>0 && seq[i-1].id==3)){
                 I onset=(id==10||id==6)?6_q:id==11?5_q:(id==36&&i==1)?14_q:0;
@@ -472,16 +559,16 @@ struct AcousticWork {
             3_q,3_q,3_q,4_q,4.4_q,3_q,5.3_q,5.8_q,3.2_q,4.8_q,3.5_q,3_q,3_q,4.1_q,4.6_q};
         return id<28?floors[id]:id==43?3.4_q:id==44?4_q:4.8_q;
     }
-    void english_clock() {
+    void english_clock(int first=0) {
         const auto& o=*english;
         I speed=divq(cfg->speed,0.955_q),pause=divq(cfg->pause,0.93_q);
         int words=0;
         for(int i=0;i<count;++i)words+=seq[i][64]>0;
-        int start=0;
-        for(int i=0;i<count;++i){
+        int start=first;
+        for(int i=first;i<count;++i){
             const auto& p=seq[i];int id=p.id;
             bool vowel=id>=28;
-            I w=expq(clip(seq[i].time.ld,-1.01_q,1.03_q)+net->prior[id]);
+            I w=expq(clip(seq[i].time.ld,-1.01_q,1.03_q)+language->prior[id]);
             I floor=en_floor(id)+(vowel&&p.tone==1?0.6_q:0);
             if(i>0 && seq[i-1].id<4 && p[64])floor=imax(floor,mul(o.minstart,vowel?6.6_q:5_q));
             if(vowel)w=mul(w,expq(mul(p[58]-mul(0.32_q,p[60]),o.stress)));
@@ -499,7 +586,8 @@ struct AcousticWork {
                 I ref=p[83]?29_q:15_q,hold=o.gap;
                 if(i>0 && i+1<count && p[81] && imin(seq[i-1][78],seq[i+1][78])<=0.251_q)
                     hold=mul(hold,o.short_comma);
-                d=clip(nearest(mul(mul(0.52_q,ref)+mul(0.48_q,w),mul(pause,hold))),5,44);
+                const int cap=control_profile.text && cfg->pause>1.05_q ? (p[83]?96:64) : 44;
+                d=clip(nearest(mul(mul(0.52_q,ref)+mul(0.48_q,w),mul(pause,hold))),5,cap);
             }
             seq[i].time.d=d;
             if(p[64])start=i;
@@ -515,10 +603,12 @@ struct AcousticWork {
             }
         }
     }
-    bool schedule() {
-        if(en)english_clock();else mandarin_clock();
-        total=0;
-        for(int i=0;i<count;++i){
+    bool schedule(int keep=0) {
+        if(!keep){
+            if(en)english_clock();else mandarin_clock();
+        }
+        total=keep ? seq[keep].time.start : 0;
+        for(int i=keep;i<count;++i){
             auto& a=seq[i].time;
             if(seq[i].forced)a.d=seq[i].forced;
             if(a.d<1 || a.d>128)return false;
@@ -527,8 +617,8 @@ struct AcousticWork {
             a.left=a.start;a.width=a.d;a.count=0;
         }
         if(en) {
-            int start=0;
-            for(int i=0;i<count;++i){
+            int start=keep;
+            for(int i=keep;i<count;++i){
                 if(seq[i][64] || seq[i].id<4)start=i;
                 if(seq[i][65] || seq[i].id<4){
                     for(int k=start;k<=i;++k){
@@ -540,11 +630,11 @@ struct AcousticWork {
         } else {
             int start=1,first=-1,vowels=0;
             for(int i=1;i<count;++i){
-                if(seq[i].initial() && i+1<count)seq[i].time.width+=seq[i+1].time.d;
-                if(seq[i-1].initial()){seq[i].time.left-=seq[i-1].time.d;seq[i].time.width+=seq[i-1].time.d;}
+                if(i>=keep && seq[i].initial() && i+1<count)seq[i].time.width+=seq[i+1].time.d;
+                if(i>=keep && seq[i-1].initial()){seq[i].time.left-=seq[i-1].time.d;seq[i].time.width+=seq[i-1].time.d;}
                 if(seq[i].id>=25){if(first<0)first=i;++vowels;}
                 if(seq[i].id==2 || seq[i].id==3){
-                    if(vowels)for(int k=start;k<i;++k) {
+                    if(vowels)for(int k=imax(keep,start);k<i;++k) {
                         seq[k].time.begin=seq[start].time.start;seq[k].time.end=seq[i].time.start;
                         seq[k].time.first=uint8_t(first);
                         seq[k].time.count=vowels;
@@ -556,6 +646,38 @@ struct AcousticWork {
 #ifdef CH8_TRACE
         if(observer)observer->duration(count,net->width,seq);
 #endif
+        return true;
+    }
+    // Called only when the previous projection tile is entirely retired.
+    // Protect the whole active word/syllable, even its unrendered suffix.
+    // Keep every prefix timeline field intact for the delayed feature ring.
+    __attribute__((noinline)) bool retime(int cursor,int phone,int origin,int& frames){
+        auto& ctl=control_profile;
+        ctl.clock_pending=false;
+        ctl.applied_clock=ctl.clock_key();
+        int cut=phone+1;
+        for(;cut<count-1;++cut){
+            const auto& p=seq[cut];
+            if(p.time.start<cursor)continue;
+            if(en ? (p.id==3 || p[64]) : !seq[cut-1].initial())break;
+        }
+        if(cut>=count-1)return true;
+        auto& c=ctl.current.p;
+        const auto& next=ctl.target.p;
+        c.speed=next.speed;c.pause=next.pause;
+        c.protect=next.protect;c.swing=next.swing;
+        // Ease the new tempo in over three phones. Keep forced pauses exact.
+        const int n=imin(3,count-1-cut);
+        int old[3];
+        for(int i=0;i<n;++i)old[i]=seq[cut+i].time.d;
+        if(en)english_clock(cut);else mandarin_clock(cut);
+        for(int i=0;i<n;++i){
+            auto& p=seq[cut+i];
+            if(p.id>=4)p.time.d=((3-i)*old[i]+(i+1)*p.time.d+2)/4;
+        }
+        if(!schedule(cut))return false;
+        frames=total;
+        total=frames-origin;
         return true;
     }
     void relative(int idx,int t,I* f){
@@ -611,6 +733,8 @@ struct AcousticWork {
         change=mul(0.085_q,onset)+mul(0.068_q,peak)+mul(0.048_q+mul(0.04_q,excited),end)
             +mul(0.024_q,cospi(x-0.48_q))-mul(0.026_q,weak);
         semis=mul(semis,cfg->joy);change=mul(change,cfg->joy);
+        if(control_profile.current.arc.onset)
+            control_profile.accent(onset,peak,end,question,semis,change);
     }
     void english_accent(const PhoneFeatures& p,I relative_pos,I& semis,I& change)const{
         const auto& o=*english;const auto& c=*cfg;
@@ -626,6 +750,8 @@ struct AcousticWork {
         accent+=mul(mul(o.swing,ONE+joy/4),shape2);
         semis=p.id>=4?mul(g,shape)+accent:0;
         change=mul(o.soft,p[69]+mul(0.35_q,p[60]))+mul(joy/8,p[58])+(p.id>=4?o.level:0);
+        if(control_profile.current.arc.onset && p.id>=4)
+            control_profile.accent(mul(p[72],ONE-r),stressed,mul(p[73],r),p[79],semis,change);
     }
     void standard(int i,int t,I pitch,I clarity,I position) {
         const auto& m=*net;
@@ -659,6 +785,7 @@ struct AcousticWork {
         I delta=smooth(gain,7+i,en?3:5,start,end);
         if(en && seq[ids[i]].eng_consonant())delta+=english->consonants;
         x[0]+=mul(semi,divq(LN2,12*0.32925287_q));
+        high+=control_profile.current.arc.knee;
         x[0]-=mul(imax(0,x[0]-high),en?0.72_q:0.64_q);
         x[2]+=divq(delta,2.44188_q);x[38]+=divq(delta,2.45_q);
     }
@@ -681,11 +808,15 @@ struct AcousticWork {
     // from the immutable encoded tokens when a long pause needs replay.
     bool select(const AcousticModel& m,int style,bool is_english,int n,uint8_t* storage){
         if(style<0 || style>=4 || (is_english && !m.bilingual) || n<3 || n>PHONES)return false;
-        model=&m;net=is_english?&m.eng:&m.zh;cfg=&m.profile(style);english=&m.en;
+        net=&m.shared;language=is_english?&m.eng:&m.zh;
+        control_profile.select(m,style,cfg,english);
         en=is_english;count=n;seq.data=storage;
         return true;
     }
+    #include "split_encoder.inc"
     bool prepare(){
+        continuation.split=0;
+        if(count>=156)return prepare_long();
         encode();
         return schedule();
     }

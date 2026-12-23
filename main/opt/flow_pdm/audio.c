@@ -28,6 +28,7 @@ enum {
     PREFILL_MIN = BLOCK_SAMPLES * DESCRIPTORS + RAMP,
     CAPACITY_MIN = PREFILL_MIN + BLOCK_SAMPLES,
 };
+_Static_assert(BLOCK_SAMPLES * DESCRIPTORS == PDM_DMA_SAMPLES, "PDM DMA capacity");
 _Static_assert(DRAIN_BLOCKS * BLOCK_SAMPLES == 200, "keep one full hop for filter drain");
 #define BARRIER() __asm__ volatile ("" ::: "memory")
 
@@ -41,7 +42,9 @@ static bool carrier_on;
 static volatile bool feeding;
 static struct {
     const int16_t *pcm;
-    uint32_t capacity, copied, pos;
+    uint32_t capacity;
+    volatile uint32_t copied;
+    uint32_t pos;
     volatile uint32_t published, played;
     volatile bool eos, done, bad_dma;
     uint16_t valid[DESCRIPTORS], missing[DESCRIPTORS];
@@ -64,7 +67,8 @@ static void IRAM_ATTR fill_block(int16_t *dst, unsigned slot)
 {
     const bool eof = stream.eos;
     const uint32_t published = stream.published;
-    const uint32_t left = published - stream.copied;
+    const uint32_t copied = stream.copied;
+    const uint32_t left = published - copied;
     const uint32_t available = eof ? left : (left > RAMP ? left - RAMP : 0);
     const uint32_t n = available < BLOCK_SAMPLES ? available : BLOCK_SAMPLES;
     uint32_t pos = stream.pos;
@@ -72,7 +76,7 @@ static void IRAM_ATTR fill_block(int16_t *dst, unsigned slot)
     for (unsigned i = 0; i < n; ++i) {
         int32_t x = stream.pcm[pos];
         if (++pos == stream.capacity) pos = 0;
-        const uint32_t first = stream.copied + i, last = left - 1 - i;
+        const uint32_t first = copied + i, last = left - 1 - i;
         const uint32_t edge = first < last ? first : last;
         if (edge < RAMP) x = x * (int32_t)edge / RAMP;
         dst[i] = (int16_t)x;
@@ -80,7 +84,8 @@ static void IRAM_ATTR fill_block(int16_t *dst, unsigned slot)
     for (unsigned i = n; i < BLOCK_SAMPLES; ++i) dst[i] = 0;
     stream.valid[slot] = n;
     stream.missing[slot] = eof ? 0 : BLOCK_SAMPLES - n;
-    stream.copied += n;
+    BARRIER();
+    stream.copied = copied + n;
     stream.pos = pos;
 }
 
@@ -284,6 +289,14 @@ uint32_t audio_stream_queued(void)
     return producer.open ? stream.published - stream.played : 0;
 }
 
+// Only PCM not yet copied by fill_block occupies the ring. Use actual
+// copies, not a fixed DMA credit: warm priming and a short fill can leave
+// fewer than three full descriptors. played remains the playback clock.
+static inline uint32_t ring_free(void)
+{
+    return stream.capacity - (stream.published - stream.copied);
+}
+
 static esp_err_t wait_for_progress(bool draining)
 {
     int64_t since = esp_timer_get_time(), last = since, now;
@@ -302,7 +315,7 @@ static esp_err_t wait_for_progress(bool draining)
         } else if (now - last >= STALL_US && !stream.done) {
             return ESP_ERR_TIMEOUT;
         }
-    } while (draining ? !stream.done : audio_stream_queued() == stream.capacity);
+    } while (draining ? !stream.done : ring_free() == 0);
     if (!draining) producer.wait_us += now - since;
     return ESP_OK;
 }
@@ -317,7 +330,7 @@ esp_err_t audio_stream_push(const int16_t *samples, uint32_t count)
             audio_stream_abort();
             return ESP_FAIL;
         }
-        const uint32_t room = stream.capacity - audio_stream_queued();
+        const uint32_t room = ring_free();
         if (!room) {
             if (!producer.started) return ESP_ERR_INVALID_STATE;
             esp_err_t err = wait_for_progress(false);

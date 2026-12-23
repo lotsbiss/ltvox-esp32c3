@@ -1,3 +1,6 @@
+#define LT_CONTROL_IMPLEMENTATION
+#include "lt_control.h"
+#undef LT_CONTROL_IMPLEMENTATION
 #include "live8.h"
 #ifdef CH8_C3_STAGED
 #include "c3_arena.h"
@@ -13,6 +16,7 @@ static bool space(unsigned c){return c==' '||c=='\r'||c=='\n'||c=='\t'||c==0x300
 static int min2(int a,int b){return a<b?a:b;}
 // Only scan one bounded span. We do not need the remaining paragraph in a new buffer.
 struct Chunk {
+    static void* operator new(size_t,void* dst)noexcept{return dst;}
     uint16_t cp[144],end[144];int count;bool missing;
     int scan(const char* data,size_t n){
         const Byte* t=(const Byte*)data;
@@ -68,9 +72,16 @@ struct Chunk {
     }
 };
 static_assert(CH8_PLAN_MAX%8==0,"8 byte arena alignment");
+#ifdef CH8_C3_FLOW
+// Only needed while producing P8. The decoder may overwrite it afterwards.
+static_assert(alignof(Chunk)<=8 && __has_trivial_destructor(Chunk));
+constexpr size_t scan_bytes=(sizeof(Chunk)+7u)&~size_t(7);
+#else
+constexpr size_t scan_bytes=0;
+#endif
 }
 size_t ch8_voice_bytes(void){
-    const size_t t=CH8_PLAN_MAX+ch8_text_bytes(),s=ch8_stream_bytes();
+    const size_t t=CH8_PLAN_MAX+scan_bytes+ch8_text_bytes(),s=ch8_stream_bytes();
     return s>t?s:t;
 }
 #ifdef CH8_C3_FLOW

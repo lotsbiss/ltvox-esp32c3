@@ -1,48 +1,71 @@
-// 16-word restart blocks. No heap, decompression is local to a block.
+// Lossless joint spelling/phone tokens, restart every 32 words.
+// Compare the first three letters against a compact key index in Flash.
+// The only state across tokens is the current spelling and pronunciation.
 int Lex::english(const char* word,B* out)const{
-    I n=le32(eng);
-    if(!n)return 0;
-    I blocks=(n+15)/16;
-    const B* table=eng+4;
-    const B* base_ptr=table+4*(blocks+1);
-    if(base_ptr>last||le32(table+blocks*4)>size_t(last-base_ptr))return -1;
-    auto probe=[&](I blk,int count)->int{
-        const B* p=base_ptr+le32(table+4*blk);
-        const B* end=base_ptr+le32(table+4*blk+4);
-        if(end>last)return -2;
-        char name[34]={};int nlen=0,np=0;
-        for(int i=0;i<count&&p<end;i++){
-            int c=*p++,wa=c&15,pa=c>>4;
-            if(wa>nlen||pa>np)return -2;
-            for(;;){
-                if(p>=end||wa>=33)return -2;
-                B ch=*p++;
-                if(ch!=255)name[wa++]=char(ch&127);
-                if(ch&128)break;
+    const I blocks=le32(eng),tablen=le32(eng+4),slots=le32(eng+8);
+    const B* tab=eng+12;
+    const B* dict=tab+tablen;
+    const B* keys=dict+slots;
+    const B* offsets=keys+2*blocks;
+    const B* stream=offsets+3*(blocks+1);
+    const auto offset=[&](I b){const B* v=offsets+3*b;return I(le16(v))|(I(v[2])<<16);};
+    I key=0;
+    for(int i=0;i<3&&word[i];++i)
+        key|=I(word[i]=='\''?1:word[i]-'a'+2)<<(10-i*5);
+    auto probe=[&](I b,bool first)->int{
+        const I lo=offset(b),hi=offset(b+1);
+        if(lo>=hi||hi>size_t(last-stream)-2)return -2;
+        const B* p=stream+lo;
+        const B* end=stream+hi;
+        unsigned bit=0;
+        char name[34];
+        int wa=0,pa=0;
+        while(p<end){
+            // The section includes two zero guard bytes for the last read.
+            const I data=(I(p[0])<<16)|(I(p[1])<<8)|p[2];
+            const I window=(data>>(9-bit))&32767;
+            I item=le16(tab+2*(window>>6));
+            if(item&0x8000){
+                const I len=1+((item>>12)&7);
+                if(len>6)return -2;
+                const I ix=(item&4095)+((window&63)>>(6-len));
+                if(2*ix>=tablen)return -2;
+                item=le16(tab+2*ix);
             }
-            name[wa]=0;nlen=wa;
-            for(;;){
-                if(p>=end||pa>=48)return -2;
-                B ch=*p++;
-                if(ch!=255){if((ch&127)>74)return -2;out[pa++]=ch&127;}
-                if(ch&128)break;
+            const I used=item>>11,slot=(item&2047)*8;
+            if(!used||used>15||slot>=slots)return -2;
+            bit+=used;p+=bit>>3;bit&=7;
+            if(p>end||(p==end&&bit))return -2;
+            const B* t=dict+slot;
+            const int a=t[0],c=t[1];
+            if(a>=128){
+                name[wa]=0;
+                int j=0;while(name[j]&&name[j]==word[j])++j;
+                if(name[j]==word[j])return pa;
+                if(name[j]>word[j])return -1;
+                if(first||a==255)return 0;
+                if(a-128>wa||c>pa)return -2;
+                wa=a-128;pa=c;
+            }else{
+                if(a>3||c>3||wa+a>33||pa+c>48)return -2;
+                for(int i=0;i<a;++i)name[wa++]=char(t[2+i]);
+                for(int i=0;i<c;++i)out[pa++]=t[5+i];
             }
-            np=pa;
-            int j=0;while(name[j]&&name[j]==word[j])j++;
-            if(name[j]==word[j])return np;
-            if(name[j]>word[j])return -1;
         }
-        return 0;
+        return -2;
     };
     I a=0,b=blocks;
     while(a<b){
-        I m=(a+b)>>1;int k=probe(m,1);
+        const I mid=(a+b)>>1;
+        const I head=le16(keys+mid*2);
+        if(head!=key){if(head>key)b=mid;else a=mid+1;continue;}
+        const int k=probe(mid,true);
         if(k>0)return k;
         if(k==-2)return -1;
-        if(k<0)b=m;else a=m+1;
+        if(k<0)b=mid;else a=mid+1;
     }
     if(!a)return 0;
-    int k=probe(a-1,16);
+    const int k=probe(a-1,false);
     return k==-2?-1:big(k,0);
 }
 static int eid(int x){return x<24?x+4:x==32?43:x==47?44:28+(x-24)/3;}

@@ -10,18 +10,79 @@ static int zstop(C x){
     if(x==';'||x==':'||x==u'、')return 5;
     return 4;
 }
+// Exact names and forms of address. Keep ordinary word boundaries such
+// as 快乐进入, 名单文件, 曾参加, 检查报告 and 小区主任 intact.
+static bool zeng_shen(const C* tail,int n){
+    return !starts(tail,n,u"加|与|观|考|选|赛|军|谋|政|演|展|会|战|拜|阅|照|看|议|股|训|访|建|透|悟|事|评|拍|天|见|禅|编|审");
+}
+static U family_reading(const Lex& lex,const C* s,int i,int n){
+    const C c=s[i],*tail=s+i+1;
+    const int left=n-i-1;
+    if(c==u'参' && i && s[i-1]==u'曾' && zeng_shen(tail,left))return lex.initial(u'深');
+    if(c==u'令' && left && *tail==u'狐')return lex.initial(u'灵');
+    if(!in(c,u"乐单区仇解曾查"))return 0;
+    const C prev=i?s[i-1]:0;
+    const bool intro=ends(s,i,u"叫|名叫|名为|请|给|向|问|谢谢|联系|欢迎|有请|这位|那位|请问|介绍|说起|提到|关于|认识|嘉宾|同学|您好");
+    bool surname=ends(s,i,u"姓") && (!left||starts(tail,left,u"名|叫|的"));
+    bool title=starts(tail,left,u"先生|女士|小姐|老师|教授|博士|医生|主任|经理|师傅|总监|将军|校长|院长|主任医师|律师|护士|警官|师父|同学|工长");
+    bool fixed=false,block=false;
+    switch(c){
+        case u'乐':
+            block=in(prev,u"快欢娱可安喜游享取玩逗俱康伯");
+            fixed=starts(tail,left,u"毅|羊|广|进");
+            if(left && *tail==u'进' && starts(tail,left,u"进步|进行|进入|进程|进度|进展|进场|进来|进去|进门") &&
+               !ends(s,i,u"主帅|名将|武将|将军|魏将|曹魏|曹操|部将|先锋|令|派"))fixed=false;
+            break;
+        case u'单':
+            block=in(prev,u"名清账简订表传菜保买双库床孤");
+            fixed=starts(tail,left,u"雄信|田芳|霁翔|士元");
+            if(starts(tail,left,u"文")&&!starts(tail,left,u"文件|文本|文档|文字|文化|文献|文书"))
+                fixed=intro||!i||ends(s,i,u"是|了|读|念|记住|记得|写着|知道|一下|说到|把");
+            break;
+        case u'区':block=in(prev,u"小社景校地园分市街新管特片赛城军战辖病选郊");break;
+        case u'仇':block=in(prev,u"报复世恩寻");fixed=starts(tail,left,u"英|远|兆鳌");break;
+        case u'解':
+            fixed=starts(tail,left,u"缙|思深");
+            block=prev==u'了' && !fixed && !ends(s,i,u"到了|见了|提了|讲了|问了|请了|读了|选了|叫了|介绍了|认识了|拜访了|联系了|采访了|邀请了|通知了|听说了");
+            break;
+        case u'曾':
+            fixed=starts(tail,left,u"国藩|国荃|巩|子曰|仕强|纪泽|荫权|宪梓|公亮|庆红|国祥|小贤|国华|雪麟");
+            if(starts(tail,left,u"明") && ends(s,i,u"名叫|名字叫|我叫|他叫|她叫"))fixed=true;
+            if(left && *tail==u'参')fixed=zeng_shen(tail+1,left-1);
+            break;
+        case u'查':block=in(prev,u"调检复审核巡排搜督观勘抽普");fixed=starts(tail,left,u"良镛|良铮|慎行");break;
+    }
+    if(!surname && (!(fixed||title)||(block&&!intro)))return 0;
+    switch(c){
+        case u'乐':return lex.initial(u'月');
+        case u'单':return lex.initial(u'善');
+        case u'区':return lex.initial(u'欧');
+        case u'仇':return lex.initial(u'求');
+        case u'解':return lex.initial(u'谢');
+        case u'曾':return lex.initial(u'增');
+        case u'查':return lex.initial(u'渣');
+    }
+    return 0;
+}
+
 bool Front::readzh(const C* s,int n,int mark){
     if(n<=0||n>COUNT){b.err=-4;return false;}
     U* p=z.py;B* known=z.covered;
     memset(known,0,n);
-    for(int i=0;i<n;i++)p[i]=le16(dict.base+(s[i]-0x4e00)*2);
-    dict.patch(s,n,p,dict.phr,5);
+    for(int i=0;i<n;i++)p[i]=dict.initial(s[i]);
+    for(int i=0;i<n;)i+=big(1,int(dict.phrase(s+i,n-i,p+i)));
     dict.patch(s,n,p,dict.lex,8,known);
     for(int i=0;i<n;i++){
         const C c=s[i],t=(i<n-1?s[i+1]:0),prev=i?s[i-1]:0;
         auto pre=[&](const C* set){return ends(s,i,set);};
         auto after=[&](const C* set){return starts(s+i+1,n-i-1,set);};
-        if(c==u'儿'){
+        if(U name=family_reading(dict,s,i,n)){
+            p[i]=name;
+            // 见到了解缙 and 介绍了解老师 contain the aspect particle 了.
+            if(c==u'解' && prev==u'了' && i>1 && ends(s,i-1,u"到|见|提|讲|问|请|读|选|叫|介绍|认识|拜访|联系|采访|邀请|通知|找到|听说"))
+                p[i-1]=Z_le5;
+        }
+        else if(c==u'儿'){
             bool lex=i==0||ends(s,i+1,LEXICAL)||starts(s+i,n-i,LEXICAL);
             p[i]=!lex&&pre(SUFFIX)?U(0x8000|tone(Z_er2,5)):Z_er2;
         } else if(c==u'谁')p[i]=Z_shei2;
@@ -69,7 +130,7 @@ bool Front::readzh(const C* s,int n,int mark){
     }
     dict.patch(s,n,p,dict.custom,8);
     const C* digits=u"零一二三四五六七八九";
-    dict.boundaries(s,n,known);
+    dict.boundaries(s,n,known,z.score);
     int total=0;
     for(int i=0;i<n;i++){
         if(((p[i]>>5)&127)<25||((p[i]>>5)&127)>=sizeof(RHYMES)||!ztone(p[i])||(p[i]&31)>24){
@@ -105,7 +166,7 @@ bool Front::readzh(const C* s,int n,int mark){
             a[81]=fl(!q);a[82]=fl(!cc);a[83]=fl(t==5);a[84]=H(4*fl(i+1<n&&(p[i+1]&32768)));
             zhmark(a,mark);a[90]=frac(small(total,18),12);
             a[91]=fl(in(s[i],u"的地得到是和们了过把被再也又在就都吗呢着吧给个要会很将把向从上下一不这那并还而让对你我他她它去来"));
-            a[92]=fl(in(s[i],u"零一二三四五六七八九两百千万亿点"));
+            a[92]=fl(in(s[i],u"零一幺二三四五六七八九两百千万亿点"));
             for(int k=0;k<5;k++){a[93+k]=fl(INITIALS[cc]&(1<<k));a[98+k]=fl(RHYMES[v]&(1<<k));}
             a[103]=frac(1,rest+1);
         }

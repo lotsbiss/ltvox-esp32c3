@@ -109,8 +109,8 @@ void batch_step24(int tm,int& phone,int nw,int origin){
             auto& r=pos+g<n?aw.norm[off+(pos+g)%span]:aw.zero;
             int c=off+pos%span;
             block.up.triple(vec,l.view(),aw.norm[c].view(),r.view());
-            silu24(vec,160);
-            aw.work->temp.pack(vec,160);
+            silu24(vec,block.up.o);
+            aw.work->temp.pack(vec,block.up.o);
             block.down.apply(vec,aw.work->temp.view());
             accum24(vec,aw.skip[skipoff+pos%skipspan].view(),144);
             item[u].pack(vec,144);
@@ -133,7 +133,7 @@ void batch_commit24(int tm,int u,int& postphone,I pitch,I clarity,int origin,int
 #ifdef CH8_C3_FLOW
         for(int j=0;j<39;++j)vec[j]=stage.head->y[ihead][j];
 #else
-        for(int j=0;j<39;++j)vec[j]=Wide::active().y[ihead][j];
+        for(int j=0;j<39;++j)vec[j]=Wide::active().row(ihead)[j];
 #endif
 #else
         const ModelPart& m=*aw.net;
@@ -177,7 +177,7 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
     // Mandarin: 10 convolution + 5 prosody.
     // English:   8 convolution + 5 prosody + 2 derivative.
     const int delay=aw.en?17:15;
-    const int frames=aw.total;
+    int frames=aw.total;
 #if CH8_FLOW_SMOOTH && defined(CH8_C3_FLOW)
     const int prior_time=vs.time;
 #endif
@@ -193,7 +193,7 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
         I pitch=divq(lnq(rate),0.32925287_q);
         I clarity=aw.en?mul(divq(c.clarity,1.12_q),opt.detail):c.clarity;
 #if CH8_TRI_LIVE
-        unsigned change=0;
+        unsigned change=0; int resume_phone=0;
 #endif
         // Ring indices and convolution bounds are local to the current
         // window. Timelines, cadence, trimming and delivery use absolute
@@ -207,6 +207,33 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
 #endif
             if(!ahead){
 #ifdef CH8_C3_WIDE
+                auto& cstate=AcousticWork::continuation;
+                if(cstate.split && ((aw.startup_split() && t) || t>=320 ||
+                                      origin+t+Wide::W>=cstate.ready_until)){
+                    const bool startup=aw.startup_split();
+                    if(!aw.finish_encoder(frames,origin))return false;
+                    if(startup){
+                        stage.startup_size(aw.total);
+                        ch8_flow_stage(7,aw.total-vs.time);
+                    }
+                }
+                // Apply a live prosody change only on a fresh tile, once
+                // the committed prefix is behind us. Voice switches reload
+                // the selected speaker and reapply controls in select().
+                if(__builtin_expect(control_profile.version!=lt_ctrl_version,0) &&
+                   control_profile.text && origin+t>=next)
+                    control_profile.retarget(a,aw.en,aw.cfg,aw.english);
+#if CH8_TRI_LIVE
+                // 128 emitted frames cover even a manual 1.6 s lead. Do
+                // not reduce the estimated prefill, rewind during replay,
+                // change the clock of a split pass, or interrupt a fade.
+                if(__builtin_expect(control_profile.clock_pending,0) &&
+                   vs.time>=128 && !cstate.split && t>=delay &&
+                   origin+t-delay==next && blended==fade &&
+                   (!ch8_voice_can_switch || ch8_voice_can_switch(1))){
+                    if(!aw.retime(origin+t,phone,origin,frames))return false;
+                }
+#endif
                 int nw=imin(Wide::W,aw.total+delay-t);
 #ifdef CH8_C3_FLOW
 #if CH8_FLOW_SMOOTH
@@ -220,9 +247,16 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
 #if CH8_TRI_LIVE
                 // A pending tail may still become a pause. Do not switch
                 // during a replay, before delivery, or inside that tail.
-                if(t>=delay && origin+t-delay==next && next && blended==fade && nw>=fade &&
-                   (!ch8_voice_can_switch || ch8_voice_can_switch(aw.count))){
-                    change=live_request();
+                if(!cstate.split && t>=delay && origin+t-delay==next && next && blended==fade && nw>=fade){
+                    const int start=imax(0,next-delay);
+                    int p=phone;
+                    while(p>0 && aw.seq[p].time.start>start)--p;
+                    resume_phone=aw.count>144 ? (p&~3) : 0;
+                    const int remaining=aw.count-resume_phone;
+                    // The old timeline survives; a large change will also
+                    // run the suffix later, between two complete tiles.
+                    const int budget=remaining>144?126:remaining;
+                    if(!ch8_voice_can_switch || ch8_voice_can_switch(budget))change=live_request();
                     if(change)nw=fade;
                 }
 #endif
@@ -248,7 +282,7 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
                 }
 #if CH8_FLOW_SMOOTH
                 else if(!stage.primed && !origin && t){
-                    const int left=16-vs.time+1-stage.count;
+                    const int left=stage.initial-vs.time+1-stage.count;
                     nw=imin(nw,imax(8,(left+3)&~3));
                 }
                 // Limit the initial bursts, then recover the normal
@@ -273,6 +307,8 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
 #endif
                 ahead=nw;current=0;
             }
+            if(__builtin_expect(control_profile.remaining!=0,0) && t>=10 && t-10<aw.total)
+                control_profile.advance(pitch,clarity);
             batch_commit24(t,current,postphone,pitch,clarity,origin,current+ahead);
             ++current;--ahead;
             int k=t-delay;
@@ -289,7 +325,16 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
                 // new speaker has warmed up at the same timeline offset.
                 previous[current-1]=f;
                 if(ahead)continue;
-                if(!live_switch(change,true))return false;
+                // Reprojection selects the new speaker but keeps this
+                // span's timeline. Carry its last applied clock across the
+                // switch. Only unmatched controls may alter the suffix.
+                const uint16_t applied_clock=control_profile.applied_clock;
+                if(!live_switch(change,true,resume_phone))return false;
+                if(control_profile.text && applied_clock!=control_profile.clock_key()){
+                    control_profile.applied_clock=applied_clock;
+                    control_profile.retarget(a,aw.en,aw.cfg,aw.english);
+                    control_profile.remaining=0;
+                }
                 origin=imax(0,next-delay);
                 blended=0;restart=true;break;
             }
@@ -305,7 +350,11 @@ bool ring_segment(int left,int right,Frame* carry,int hold){
                 ++next;
                 continue;
             }
-            if(AcousticWork::active(f)){
+            // An extended internal break has speech on both sides. Deliver
+            // it as decoded instead of replaying a long silent suffix.
+            const auto& here=aw.seq[aw.ids[slot(k)]];
+            if(AcousticWork::active(f) || (last>=0 && here.id==3 &&
+                here.time.d>(aw.en?44:52) && aw.ids[slot(k)]+2<aw.count)){
                 if(last<0)next=imax(0,pos-left);
                 last=pos;
             }

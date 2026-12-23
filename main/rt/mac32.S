@@ -484,6 +484,7 @@ PENTRY ch8_raw16_16,64,16
     j .LQenter
 .endm
 .p2align 2
+#ifndef CH8_C3_MIXED
 QENTRY ch8_quad16_32,128,1
 QENTRY ch8_quad16_24,96,1
 QENTRY ch8_quadflex_32,128
@@ -492,6 +493,7 @@ QENTRY ch8_quadflex_16,64
 QENTRY ch8_quadhalf_32,128,0,1
 QENTRY ch8_quadhalf_24,96,0,1
 QENTRY ch8_quadhalf_16,64,0,1
+#endif
 // Optional all-in-one entry. a5/a6 combine split masks at bit 8
 // and above with the per-pair shift below. a7 holds n*4.
 // A limit of 160 taps means at most 10 groups, within each 16-bit mask.

@@ -16,15 +16,18 @@ unsigned live_request()const{
     return 0;
 }
 
-__attribute__((noinline)) bool live_reproject(bool in_span){
+__attribute__((noinline)) bool live_reproject(bool in_span,int first){
     static_assert(CH8_PLAN_MAX%8==0);
     static_assert(CH8_PLAN_MAX+PHONES*sizeof(Timeline)<=C3_FLOW_SCRATCH);
-    // The front end and saved timelines do not coexist. Only the front
-    // end uses the tail of this arena while reading the lexicon.
+    // A switch is accepted only after the previous tile has retired,
+    // or between spans. There are no pending head rows at either point.
+    // Build the front end in the idle panel. Keep the plan and timeline
+    // below tile() scratch, and invalidate the panel before projection.
     auto* plan=ch8_wide_buf;
     auto* temp=plan+CH8_PLAN_MAX;
     const int bytes=ch8_text_plan(live.lex,live.lex_bytes,live.text,live.length,live_style,
-                                  temp,size_t(C3_FLOW_SCRATCH)-CH8_PLAN_MAX,plan,CH8_PLAN_MAX,nullptr);
+                                  ch8_voc_buf,C3_WORK_OFFSET,plan,CH8_PLAN_MAX,nullptr);
+    bind_panel(ch8_voc_buf,C3_WORK_OFFSET);
     if(bytes<=0)return false;
     Reader r(plan,size_t(bytes),"CH8P0001");
     if(r.integer()!=live_style)return false;
@@ -57,15 +60,15 @@ __attribute__((noinline)) bool live_reproject(bool in_span){
         if(!aw.select(a,live_style,p.lang,p.n,live_storage+p.offset*sizeof(Encoded)))return false;
         // The text cursor and durations belong to the old timeline.
         // Recompute only the acoustic states, not a new schedule.
-        aw.encode();
+        aw.revoice(first);
     }
     return true;
 }
 
-bool live_switch(unsigned id,bool in_span){
+bool live_switch(unsigned id,bool in_span,int first=0){
     const VoiceTable& next=voices[id-1];
-    if(!a.load(live_acoustic,867820,next.data,next.magic))return false;
-    if((in_span||live_staged)&&!live_reproject(in_span))return false;
+    if(!a.load(live_acoustic,441484,next.data,next.magic))return false;
+    if((in_span||live_staged)&&!live_reproject(in_span,first))return false;
     selected=&next;
     live.notify(id,accepted);
     return true;

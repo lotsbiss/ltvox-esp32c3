@@ -85,7 +85,10 @@ static inline I spectral_exp32(I x){
     // Bound includes integer rounding of both reference evaluations,
     // knot and product rounding, and the quadratic Taylor remainder.
     U guard=2u+(U(b)>>23);
-    if(__builtin_expect(((v&511u)-guard)>=512u-2*guard,0))
+    // Test both tails [0,guard) and [512-guard,512) with one
+    // rotation modulo 512. The positive Q28 knots give guard <= 257,
+    // and the actual maximum (exp(1.4) in Q28) gives guard <= 131.
+    if(__builtin_expect(((v+guard)&511u)<2*guard,0))
         return spectral_slow32(x);
     return I(v>>9);
 }
@@ -282,6 +285,9 @@ static CH8_R_HOT(inv) void render_inverse32(Cplx* x,const I* bins,U bound){
 CH8_R_HOT(mix) const H* render(const VocModel& m,VocState& s,int i,const I* c,I* e){
     // Keep the generic FFT helpers available to other users of the header.
     (void)&ch8::real32; (void)&ch8::inverse32;
+#ifdef CH8_C3_FLOW
+    auto& wave=(new(&bins) Bins)->data;
+#endif
     U room=(1u<<29)-2048;
     if(!s.time)excite32(m,s,hz[i],hz[i],wave,room);
     for(int j=0;j<200;j++){
@@ -334,9 +340,13 @@ CH8_R_HOT(mix) const H* render(const VocModel& m,VocState& s,int i,const I* c,I*
         bound|=(U(b)+(1u<<27))|(U(d)+(1u<<27));
     }
     render_inverse32(fft,wave,bound);
+#ifdef CH8_C3_FLOW
+    auto& pcm=(new(&samples) Samples)->data;
+#endif
     // The fast inverse proves |fft[j].r| < 1.415 * 2^27 + 1024.
     // Keep the full product when the spectrum required its slow path.
     if(__builtin_expect(bound<(1u<<28),1)){
+        #pragma GCC unroll 2
         for(int j=0;j<200;j++){
             I y=s.tail[j]+win32(fft[j].r,m.win[j]);
             s.tail[j]=win32(fft[j+200].r,m.win[j+200]);

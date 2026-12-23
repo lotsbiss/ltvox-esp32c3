@@ -82,6 +82,31 @@ static bool isword(const C* p,int n,const char* s){
     while(*s){if(k==n||!latin(p[k])||lower(p[k])!=*s)return false;++k;++s;}
     return k==n;
 }
+// Pick the local language, even for a measurement inside a mixed line.
+// An ASCII unit suffix alone should not switch the number to English.
+static bool chinese_context(const C* s,int n){
+    // Inspect the normalized prefix so a Chinese unit can carry across
+    // a list separator (98.6 MHz、101 MHz). A new English word ends it.
+    while(n && (white(s[n-1])||in(s[n-1],u":,、;=<>~/(【“\""))) --n;
+    if(n>=2 && (isword(s+n-2,2,"fm")||isword(s+n-2,2,"am"))){
+        n-=2;
+        while(n && white(s[n-1]))--n;
+    }
+    return n && cn(s[n-1]);
+}
+static const C* zh_unit(const C* p,int n){
+    struct Unit {const char* key;const C* name;};
+    static const Unit units[]={
+        {"hz",u"赫兹"},{"khz",u"千赫"},{"mhz",u"兆赫"},{"ghz",u"吉赫"},
+        {"kb",u"千字节"},{"mb",u"兆字节"},{"gb",u"吉字节"},{"tb",u"太字节"},
+        {"kbps",u"千比特每秒"},{"mbps",u"兆比特每秒"},{"gbps",u"吉比特每秒"},
+        {"ms",u"毫秒"},{"fps",u"帧每秒"},{"db",u"分贝"},{"v",u"伏"},{"mv",u"毫伏"},
+        {"a",u"安培"},{"ma",u"毫安"},{"mah",u"毫安时"},{"w",u"瓦"},{"kw",u"千瓦"},
+        {"kg",u"千克"},{"km",u"千米"},{"cm",u"厘米"},{"mm",u"毫米"}
+    };
+    for(const auto& u:units)if(isword(p,n,u.key))return u.name;
+    return nullptr;
+}
 static const char* unitname(const C* p,int n,bool one){
     struct Unit {const char* key;const char* name;const char* singular;};
     static const Unit units[]={
@@ -99,6 +124,36 @@ static bool caps(C c){return c>='A'&&c<='Z';}
 static bool hasfield(const C* s,int n){
     while(n&&(white(s[n-1])||in(s[n-1],u"为是:")))n--;
     return ends(s,n,u"号码|尾号|编号|型号|验证码|电话|密码|序列号|门牌号|房间号");
+}
+// Mainland mobile numbers, unbroken or grouped as 3-4-4. Only consume
+// a complete number. Keep identifiers, quantities and dates on their own paths.
+static int mobile_end(const C* s,int i,int n,bool pure){
+    if(pure || (i && isname(s[i-1])))return 0;
+    int a=i;
+    if(i+3<=n && s[i]=='+' && s[i+1]=='8' && s[i+2]=='6'){
+        i=skipspace(s,i+3,n);
+        if(i<n && s[i]=='-')++i;
+    }
+    if(n-i<11 || s[i]!='1'||s[i+1]<'3'||s[i+1]>'9')return 0;
+    int prefix=a;
+    while(prefix && (white(s[prefix-1])||in(s[prefix-1],u"为是:"))) --prefix;
+    const bool named=ends(s,prefix,u"手机|手机号|手机号码|电话号码|电话|联系电话|联系方式|拨打|拨通|热线");
+    if(!named && (hasfield(s,a)||ends(s,prefix,u"订单号|订单|卡号|账号|单号|学号|工号|快递号|流水号|身份证号")))return 0;
+    int j=readnum(s,i,n);
+    if(j==i+3){
+        for(int k=0;k<2;++k){
+            if(s[j]=='-')++j;
+            else if(white(s[j]))j=skipspace(s,j,n);
+            else return 0;
+            int end=readnum(s,j,n);
+            if(end-j!=4)return 0;
+            j=end;
+        }
+    }else if(j!=i+11)return 0;
+    const int m=skipspace(s,j,n);
+    if(isname(s[j]) || (m>j && latin(s[m]) && !named) || (s[j]=='.'&&dig(s[j+1])) || (s[j]==','&&readnum(s,j+1,n)==j+4) ||
+       in(s[m],u"%万亿年月日个次米元人辆台张秒度件吨块斤℃°℉"))return 0;
+    return j;
 }
 int Front::normal(int n){
     nout=0;
@@ -153,6 +208,18 @@ int Front::normal(int n){
         }
         bool sign=in(c,u"+-")&&dig(src[i+1])&&!isname(prev);
         if(dig(c)||sign){
+            int mobile=(c=='1'||c=='+')?mobile_end(src,i,n,pure):0;
+            if(mobile){
+                if(sign){literal(u"加八六、");i+=3;}
+                int count=0;
+                for(;i<mobile;++i)if(dig(src[i])){
+                    if(count==3||count==7)put(u'、');
+                    put(src[i]=='1'?u'幺':zhnums[numb(src[i])]);
+                    ++count;
+                }
+                enrun=false;
+                continue;
+            }
             int a=i+int(sign),j=readnum(src,a,n),l=j-a;
             if(!pure&&!latin(prev)&&l==4&&in(src[j],u"-/.")){
                 int m=readnum(src,j+1,n);
@@ -199,11 +266,14 @@ int Front::normal(int n){
                 int e=readnum(src,j+1,n);while(j<e)zhbuf[size++]=src[j++];
             }
             int m=skipspace(src,j,n),e=m;while(e<n&&latin(src[e]))++e;
-            const char* unit=(m!=e&&!dig(src[e])&&!latin(prev))?unitname(src+m,e-m,size==1&&c=='1'):nullptr;
+            const bool zh_number=!pure && chinese_context(norm,nout);
+            const bool have_unit=m!=e&&!dig(src[e])&&(!latin(prev)||zh_number);
+            const C* chinese=have_unit&&zh_number?zh_unit(src+m,e-m):nullptr;
+            const char* unit=have_unit&&!zh_number?unitname(src+m,e-m,size==1&&c=='1'):nullptr;
             const bool percent=src[m]=='%';
-            bool product=latin(prev)||(size==1&&in(c,u"23458")&&e==m+1&&in(src[m],u"dkDKgG"));
+            bool product=(latin(prev)&&!zh_number)||(size==1&&in(c,u"23458")&&e==m+1&&in(src[m],u"dkDKgG"));
             bool field=in(src[m],u"年月日点分秒度米个次台元千万百℃°℉");
-            bool speakEn=pure||unit||product||(enrun&&!field&&!percent);
+            bool speakEn=pure||unit||product||(!zh_number&&enrun&&!field&&!percent);
             if(!speakEn&&percent)literal(u"百分之");
             if(sign){
                 if(speakEn)literal(c=='+'?" plus ":" minus ");
@@ -213,8 +283,9 @@ int Front::normal(int n){
                             (l>=7&&!in(src[m],u"万亿年月日个次米元人辆台张秒"))))chinesenum(zhbuf,l,true);
             else decimal(zhbuf,size,speakEn);
             if(percent&&speakEn)literal(" percent ");
+            if(chinese)literal(chinese);
             if(unit){literal(unit);put(' ');}
-            enrun=speakEn;i=unit?e:percent?m+1:j;
+            enrun=speakEn;i=(unit||chinese)?e:percent?m+1:j;
             continue;
         }
         if(cn(c))enrun=false;

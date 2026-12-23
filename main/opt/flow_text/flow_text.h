@@ -11,7 +11,8 @@ extern "C" {
 typedef int (*Ch8Read)(void *context, char *dst, size_t capacity);
 enum { CH8_READ_ERROR = -7, CH8_TAG_ERROR = -8 };
 /* Preflight one complete text line. Voice commands without text belong to
- * the UART layer. Numeric brackets are reserved for [01], [02] and [03]. */
+ * the UART layer. Numeric brackets are reserved for [01], [02] and [03].
+ * The exact UTF-8 strings 【01】, 【02】 and 【03】 are equivalent aliases. */
 int ch8_validate_tags(const char *text, size_t size);
 /* Optional console hook. Return and clear a pending 1..3 selection, or 0.
  * Called by the producer at plan boundaries and, with CH8_TRI_LIVE,

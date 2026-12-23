@@ -1,6 +1,17 @@
 #pragma once
 #include <stddef.h>
 
+// Exact UTF-8 aliases for the three voice labels. Other Chinese
+// brackets, including dates such as 【2026】, stay ordinary text.
+enum { CH8_CN_TAG_BYTES=8 };
+static inline unsigned ch8_cn_role(const char* s,size_t n){
+    const unsigned char* b=(const unsigned char*)s;
+    if(n<CH8_CN_TAG_BYTES || b[0]!=0xe3 || b[1]!=0x80 || b[2]!=0x90 ||
+       b[3]!='0' || b[4]<'1' || b[4]>'3' ||
+       b[5]!=0xe3 || b[6]!=0x80 || b[7]!=0x91)return 0;
+    return b[4]-'0';
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
